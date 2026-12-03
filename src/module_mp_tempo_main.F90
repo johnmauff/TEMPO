@@ -356,7 +356,7 @@ module module_mp_tempo_main
     ! snow moments
     do k = 1, nz
       if (l_qs(k)) then
-        tc0 = min(-0.1, temp(k)-t0)
+        tc0 = min(-0.1_wp, temp(k)-t0)
         call snow_moments(rs=rs(k), tc=tc0, &
           smob=smob(k), smoc=smoc(k), ns=ns(k), &
           smo0=smo0(k), smo1=smo1(k), smo2=smo2(k), &
@@ -507,7 +507,7 @@ module module_mp_tempo_main
       smog(k) = 0._dp
       ns(k) = 0._dp
       if (l_qs(k)) then
-        tc0 = min(-0.1, temp(k)-t0)
+        tc0 = min(-0.1_wp, temp(k)-t0)
         call snow_moments(rs=rs(k), tc=tc0, &
           smob=smob(k), smoc=smoc(k), &
           smo2=smo2(k))
@@ -773,7 +773,7 @@ module module_mp_tempo_main
       smoz(k) = 0._dp
       ns(k) = 0._dp
       if (l_qs(k)) then
-        tc0 = min(-0.1, temp(k)-t0)
+        tc0 = min(-0.1_wp, temp(k)-t0)
         call snow_moments(rs=rs(k), tc=tc0, &
           smob=smob(k), smoc=smoc(k), &
           smo2=smo2(k), smoz=smoz(k))

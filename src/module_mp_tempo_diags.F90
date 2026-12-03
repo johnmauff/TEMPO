@@ -48,7 +48,7 @@ module module_mp_tempo_diags
           min(real(0.5_dp*(3._dp+real(mu_i, kind=dp))*ilami(k), kind=wp), 125.e-6_wp))
       endif
       if (l_qs(k)) then
-        tc0 = min(-0.1, temp(k)-t0)
+        tc0 = min(-0.1_wp, temp(k)-t0)
         call snow_moments(rs=rs(k), tc=tc0, smob=smob, smoc=smoc)
         re_qs(k) = max(5.01e-6_wp, min(real(0.5_wp*(smoc/smob), kind=wp), 999.e-6_wp))
       endif 
