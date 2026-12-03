@@ -316,7 +316,11 @@ module module_mp_tempo_main
     tempo_main_diags%snow_liquid_equiv_precip = 0._wp
     tempo_main_diags%graupel_liquid_equiv_precip = 0._wp
     tempo_main_diags%frz_rain_precip = 0._wp
-  
+    ! Reset with the precipitation it is computed from: a column without condensate or
+    ! supersaturation returns early, before frozen_fraction is set, and would otherwise keep
+    ! the previous column's value (or, on the first column, uninitialized memory).
+    tempo_main_diags%frozen_fraction = 0._wp
+
     ! initialization -----------------------------------------------------------------------------
     do k = 1, nz
       temp(k) = t1d(k)
