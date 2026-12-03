@@ -12,6 +12,7 @@ module module_mp_tempo_driver
   private
 
   public :: tempo_init, tempo_run, ty_tempo_driver_diags, tempo_aerosol_surface_emissions
+  public :: tempo_set_table_cfgs
   
   type(ty_tempo_table_cfgs) :: tempo_table_cfgs
 
@@ -180,6 +181,14 @@ module module_mp_tempo_driver
       endif 
     endif
   end subroutine tempo_init
+
+  subroutine tempo_set_table_cfgs(table_cfgs)
+    !! set the lookup table names that tempo_init reads (call before tempo_init);
+    !! without a call tempo_init uses the defaults in ty_tempo_table_cfgs
+    type(ty_tempo_table_cfgs), intent(in) :: table_cfgs
+
+    tempo_table_cfgs = table_cfgs
+  end subroutine tempo_set_table_cfgs
 
 !> \section arg_table_tempo_run Argument Table
 !! \htmlinclude tempo_run.html
