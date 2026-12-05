@@ -12,6 +12,7 @@ module module_mp_tempo_driver
   private
 
   public :: tempo_init, tempo_run, ty_tempo_driver_diags, tempo_aerosol_surface_emissions
+  public :: tempo_diags_device_exit
   public :: tempo_set_table_cfgs
   
   type(ty_tempo_table_cfgs) :: tempo_table_cfgs
@@ -322,10 +323,15 @@ module module_mp_tempo_driver
     if (present(land_input)) allocate(land1d)
 
     ! allocate diagnostics
+    ! OpenACC: each array is also created on the device when it is allocated and stays there
+    ! (no copy per call): tempo_run_device writes every element of every allocated array on
+    ! each call, so the device copy never needs the host resets below; callers read the
+    ! device copy (present), or "update self" for host use.
     ! 3d diagnostics have configuration flags
     if (tempo_cfgs%cloud_number_mixing_ratio_flag) then
       if (.not. allocated(tempo_diags%cloud_number_mixing_ratio)) then
         allocate(tempo_diags%cloud_number_mixing_ratio(its:ite, kts:kte, jts:jte), source=0._wp)
+        !$acc enter data create(tempo_diags%cloud_number_mixing_ratio)
       else
         tempo_diags%cloud_number_mixing_ratio = 0._wp
       endif
@@ -334,6 +340,7 @@ module module_mp_tempo_driver
     if (tempo_cfgs%rain_med_vol_diam_flag) then
       if (.not. allocated(tempo_diags%rain_med_vol_diam)) then
         allocate(tempo_diags%rain_med_vol_diam(its:ite, kts:kte, jts:jte), source=0._wp)
+        !$acc enter data create(tempo_diags%rain_med_vol_diam)
       else
         tempo_diags%rain_med_vol_diam = 0._wp
       endif
@@ -342,6 +349,7 @@ module module_mp_tempo_driver
     if (tempo_cfgs%graupel_med_vol_diam_flag) then
       if (.not. allocated(tempo_diags%graupel_med_vol_diam)) then
         allocate(tempo_diags%graupel_med_vol_diam(its:ite, kts:kte, jts:jte), source=0._wp)
+        !$acc enter data create(tempo_diags%graupel_med_vol_diam)
       else
         tempo_diags%graupel_med_vol_diam = 0._wp
       endif
@@ -350,6 +358,7 @@ module module_mp_tempo_driver
     if (tempo_cfgs%refl10cm_flag) then
       if (.not. allocated(tempo_diags%refl10cm)) then
         allocate(tempo_diags%refl10cm(its:ite, kts:kte, jts:jte), source=-35._wp)
+        !$acc enter data create(tempo_diags%refl10cm)
       else
         tempo_diags%refl10cm = -35._wp
       endif
@@ -358,6 +367,7 @@ module module_mp_tempo_driver
     if (tempo_cfgs%re_cloud_flag) then
       if (.not. allocated(tempo_diags%re_cloud)) then
         allocate(tempo_diags%re_cloud(its:ite, kts:kte, jts:jte), source=0._wp)
+        !$acc enter data create(tempo_diags%re_cloud)
       else
         tempo_diags%re_cloud = 0._wp
       endif
@@ -366,6 +376,7 @@ module module_mp_tempo_driver
     if (tempo_cfgs%re_ice_flag) then
       if (.not. allocated(tempo_diags%re_ice)) then
         allocate(tempo_diags%re_ice(its:ite, kts:kte, jts:jte), source=0._wp)
+        !$acc enter data create(tempo_diags%re_ice)
       else
         tempo_diags%re_ice = 0._wp
       endif
@@ -374,6 +385,7 @@ module module_mp_tempo_driver
     if (tempo_cfgs%re_snow_flag) then
       if (.not. allocated(tempo_diags%re_snow)) then
         allocate(tempo_diags%re_snow(its:ite, kts:kte, jts:jte), source=0._wp)
+        !$acc enter data create(tempo_diags%re_snow)
       else
         tempo_diags%re_snow = 0._wp
       endif
@@ -383,7 +395,9 @@ module module_mp_tempo_driver
     if (tempo_cfgs%max_hail_diameter_flag) then
       if (.not. allocated(tempo_diags%max_hail_diameter_sfc)) then
         allocate(tempo_diags%max_hail_diameter_sfc(its:ite, jts:jte), source=0._wp)
+        !$acc enter data create(tempo_diags%max_hail_diameter_sfc)
         allocate(tempo_diags%max_hail_diameter_column(its:ite, jts:jte), source=0._wp)
+        !$acc enter data create(tempo_diags%max_hail_diameter_column)
       else
         tempo_diags%max_hail_diameter_sfc = 0._wp
         tempo_diags%max_hail_diameter_column = 0._wp
@@ -393,11 +407,17 @@ module module_mp_tempo_driver
     ! precipitation
     if (.not. allocated(tempo_diags%rain_precip)) then
       allocate(tempo_diags%rain_precip(its:ite, jts:jte), source=0._wp)
+      !$acc enter data create(tempo_diags%rain_precip)
       allocate(tempo_diags%ice_liquid_equiv_precip(its:ite, jts:jte), source=0._wp)
+      !$acc enter data create(tempo_diags%ice_liquid_equiv_precip)
       allocate(tempo_diags%snow_liquid_equiv_precip(its:ite, jts:jte), source=0._wp)
+      !$acc enter data create(tempo_diags%snow_liquid_equiv_precip)
       allocate(tempo_diags%graupel_liquid_equiv_precip(its:ite, jts:jte), source=0._wp)
+      !$acc enter data create(tempo_diags%graupel_liquid_equiv_precip)
       allocate(tempo_diags%frozen_fraction(its:ite, jts:jte), source=0._wp)
+      !$acc enter data create(tempo_diags%frozen_fraction)
       allocate(tempo_diags%frz_rain_precip(its:ite, jts:jte), source=0._wp)
+      !$acc enter data create(tempo_diags%frz_rain_precip)
     else
       tempo_diags%rain_precip = 0._wp
       tempo_diags%ice_liquid_equiv_precip = 0._wp
@@ -585,6 +605,44 @@ module module_mp_tempo_driver
   end subroutine tempo_run
 
 
+  subroutine tempo_diags_device_exit(tempo_diags)
+    !! OpenACC: removes the device copies of the diagnostics that tempo_run creates when it
+    !! allocates them; call it before tempo_diags is deallocated or goes out of scope (a freed
+    !! host array left mapped could be found again at a reused address). No-op without OpenACC.
+    type(ty_tempo_driver_diags), intent(inout) :: tempo_diags
+
+    if (allocated(tempo_diags%rain_precip)) then
+      !$acc exit data delete(tempo_diags%rain_precip, tempo_diags%ice_liquid_equiv_precip, &
+      !$acc   tempo_diags%snow_liquid_equiv_precip, tempo_diags%graupel_liquid_equiv_precip, &
+      !$acc   tempo_diags%frozen_fraction, tempo_diags%frz_rain_precip)
+    endif
+    if (allocated(tempo_diags%max_hail_diameter_sfc)) then
+      !$acc exit data delete(tempo_diags%max_hail_diameter_sfc, tempo_diags%max_hail_diameter_column)
+    endif
+    if (allocated(tempo_diags%refl10cm)) then
+      !$acc exit data delete(tempo_diags%refl10cm)
+    endif
+    if (allocated(tempo_diags%re_cloud)) then
+      !$acc exit data delete(tempo_diags%re_cloud)
+    endif
+    if (allocated(tempo_diags%re_ice)) then
+      !$acc exit data delete(tempo_diags%re_ice)
+    endif
+    if (allocated(tempo_diags%re_snow)) then
+      !$acc exit data delete(tempo_diags%re_snow)
+    endif
+    if (allocated(tempo_diags%rain_med_vol_diam)) then
+      !$acc exit data delete(tempo_diags%rain_med_vol_diam)
+    endif
+    if (allocated(tempo_diags%graupel_med_vol_diam)) then
+      !$acc exit data delete(tempo_diags%graupel_med_vol_diam)
+    endif
+    if (allocated(tempo_diags%cloud_number_mixing_ratio)) then
+      !$acc exit data delete(tempo_diags%cloud_number_mixing_ratio)
+    endif
+  end subroutine tempo_diags_device_exit
+
+
 #ifdef _OPENACC
   subroutine tempo_run_device(tempo_cfgs, dt, is_first_step, use_temperature, nc_single_moment, &
     t, th, pii, p, w, dz, qv, qc, qr, qi, qs, qg, ni, nr, nc, nwfa, nifa, ng, qb, &
@@ -622,6 +680,7 @@ module module_mp_tempo_driver
       re_cloud1d, re_ice1d, re_snow1d, max_hail_diameter1d, cloud_number_mixing_ratio1d
     type(ty_tempo_main_diags) :: tempo_main_diags
     logical :: aero, hail, do_cnmr, do_rmvd, do_gmvd, do_re, do_refl, do_hail
+    logical :: do_rec, do_rei, do_res
     integer :: i, j, k
     ! tempo_main_column's work arrays, gang-private: allocated once per launch by the OpenACC
     ! runtime instead of from the device heap per column (as tempo_main's automatic arrays were)
@@ -651,6 +710,12 @@ module module_mp_tempo_driver
     do_gmvd = present(graupel_med_vol_diam) .and. tempo_cfgs%graupel_med_vol_diam_flag
     do_re = tempo_cfgs%re_cloud_flag .and. tempo_cfgs%re_ice_flag .and. tempo_cfgs%re_snow_flag .and. &
       present(re_cloud) .and. present(re_ice) .and. present(re_snow)
+    ! each effective radius array is written whenever it exists (its flag): the column value is
+    ! 0 unless do_re (tempo_main computes all three or none), the host loop's reset value, so
+    ! the device-resident array is fully defined on every call
+    do_rec = present(re_cloud) .and. tempo_cfgs%re_cloud_flag
+    do_rei = present(re_ice) .and. tempo_cfgs%re_ice_flag
+    do_res = present(re_snow) .and. tempo_cfgs%re_snow_flag
     do_refl = present(refl10cm) .and. tempo_cfgs%refl10cm_flag
     do_hail = present(max_hail_diameter_sfc) .and. present(max_hail_diameter_column) .and. &
       tempo_cfgs%max_hail_diameter_flag
@@ -668,26 +733,9 @@ module module_mp_tempo_driver
     if (hail) then
       !$acc enter data copyin(ng, qb)
     endif
-    !$acc enter data copyin(rain_precip, ice_liquid_equiv_precip, snow_liquid_equiv_precip, &
-    !$acc   graupel_liquid_equiv_precip, frozen_fraction, frz_rain_precip)
-    if (do_hail) then
-      !$acc enter data copyin(max_hail_diameter_sfc, max_hail_diameter_column)
-    endif
-    if (do_refl) then
-      !$acc enter data copyin(refl10cm)
-    endif
-    if (do_re) then
-      !$acc enter data copyin(re_cloud, re_ice, re_snow)
-    endif
-    if (do_rmvd) then
-      !$acc enter data copyin(rain_med_vol_diam)
-    endif
-    if (do_gmvd) then
-      !$acc enter data copyin(graupel_med_vol_diam)
-    endif
-    if (do_cnmr) then
-      !$acc enter data copyin(cloud_number_mixing_ratio)
-    endif
+    ! the diagnostics (precipitation, hail, refl10cm, effective radii, median volume diameters,
+    ! cloud number) are tempo_diags arrays, created on the device by tempo_run when allocated:
+    ! present, written in full by the kernel, not copied
 
     !$acc parallel loop gang collapse(2) default(present) &
     !$acc   private(t1d, p1d, qv1d, qc1d, qr1d, qi1d, qs1d, qg1d, ni1d, nr1d, w1d, dz1d, &
@@ -858,11 +906,9 @@ module module_mp_tempo_driver
           if (do_cnmr) cloud_number_mixing_ratio(i,k,j) = cloud_number_mixing_ratio1d(k)
           if (do_rmvd) rain_med_vol_diam(i,k,j) = rain_med_vol_diam1d(k)
           if (do_gmvd) graupel_med_vol_diam(i,k,j) = graupel_med_vol_diam1d(k)
-          if (do_re) then
-            re_cloud(i,k,j) = re_cloud1d(k)
-            re_ice(i,k,j) = re_ice1d(k)
-            re_snow(i,k,j) = re_snow1d(k)
-          endif
+          if (do_rec) re_cloud(i,k,j) = re_cloud1d(k)
+          if (do_rei) re_ice(i,k,j) = re_ice1d(k)
+          if (do_res) re_snow(i,k,j) = re_snow1d(k)
           if (do_refl) refl10cm(i,k,j) = refl10cm1d(k)
           if (aero) then
             nc(i,k,j) = nc1d(k)
@@ -891,26 +937,6 @@ module module_mp_tempo_driver
       enddo
     enddo
 
-    if (do_cnmr) then
-      !$acc exit data copyout(cloud_number_mixing_ratio)
-    endif
-    if (do_gmvd) then
-      !$acc exit data copyout(graupel_med_vol_diam)
-    endif
-    if (do_rmvd) then
-      !$acc exit data copyout(rain_med_vol_diam)
-    endif
-    if (do_re) then
-      !$acc exit data copyout(re_cloud, re_ice, re_snow)
-    endif
-    if (do_refl) then
-      !$acc exit data copyout(refl10cm)
-    endif
-    if (do_hail) then
-      !$acc exit data copyout(max_hail_diameter_sfc, max_hail_diameter_column)
-    endif
-    !$acc exit data copyout(rain_precip, ice_liquid_equiv_precip, snow_liquid_equiv_precip, &
-    !$acc   graupel_liquid_equiv_precip, frozen_fraction, frz_rain_precip)
     if (hail) then
       !$acc exit data copyout(ng, qb)
     endif

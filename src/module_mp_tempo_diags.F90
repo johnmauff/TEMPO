@@ -12,7 +12,7 @@ module module_mp_tempo_diags
 
   subroutine effective_radius(temp, l_qc, nc, ilamc, l_qi, ilami, l_qs, rs, &
     re_qc, re_qi, re_qs)
-    !$acc routine seq
+    !$acc routine vector
     !! effective radius values for cloud water, cloud ice and snow
     !!
     !! \(r_{e} = 0.5\frac{\int_0^\infty D^{3}n(D)dD}{\int_0^\infty D^2n(D)dD}\)
@@ -30,6 +30,7 @@ module module_mp_tempo_diags
     integer :: k, nz, nu_c
 
     nz = size(l_qc)
+    !$acc loop vector private(smob, smoc, tc0, nu_c)
     do k = 1, nz
        re_qc(k) = 0._wp
        re_qi(k) = 0._wp
@@ -60,7 +61,7 @@ module module_mp_tempo_diags
   subroutine reflectivity_10cm(refl10cm_from_melting_flag, &
     temp, l_qr, rr, nr, ilamr, l_qs, rs, smoc, smob, smoz, &
     l_qg, rg, ng, idx, ilamg, dbz, ze_rain, ze_snow, ze_graupel)
-    !$acc routine seq
+    !$acc routine vector
     !! 10-cm radar reflectivity
     !! 
     !! contributions from melting snow and graupel are optionally included
@@ -88,6 +89,7 @@ module module_mp_tempo_diags
       k_melt = find_melting_level(temp, l_qr, l_qs, l_qg)
     endif
 
+    !$acc loop vector private(n0_r, lamr, n0_g)
     do k = nz, 1, -1
       dbz(k) = -35._wp
        
@@ -405,7 +407,7 @@ module module_mp_tempo_diags
 
 
   subroutine max_hail_diam(rho, rg, ng, ilamg, idx, max_hail_diameter)
-    !$acc routine seq
+    !$acc routine vector
     !! estimates maximmum hail diameter [mm] using a binned approach
     !! 
     !! see [Jensen et al. (2023)](https://doi.org/10.1175/MWR-D-21-0319.1)
@@ -420,6 +422,7 @@ module module_mp_tempo_diags
     real(dp), parameter :: threshold_conc = 0.0005
 
     nz = size(rho)
+    !$acc loop vector private(lamg, n0_g, sum_nh, sum_t, f_d, hail_max, n)
     do k = 1, nz
       max_hail_diameter(k) = 0._wp
       if(rg(k)/rho(k) >= 1.e-6_wp) then
@@ -429,6 +432,7 @@ module module_mp_tempo_diags
 
         sum_nh = 0._dp
         sum_t = 0._dp
+        !$acc loop seq
         do n = nhbins, 1, -1
           f_d = n0_g*hbins(n)**mu_g * exp(-lamg*hbins(n)) * dhbins(n)
           sum_nh = sum_nh + f_d

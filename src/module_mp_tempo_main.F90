@@ -537,7 +537,8 @@ module module_mp_tempo_main
     endif 
     if (.not. tempo_cfgs%turn_off_micro_flag) then
       call ice_nucleation(temp, rho, w1d, qv, qvsi, ssati, ssatw, &
-        nwfa1d, nifa1d, nwfa, nifa, ni, smo0, rc, nc, rr, nr, ilamr, tend, dt, odt)
+        present(nwfa1d), present(nifa1d), nwfa, nifa, ni, smo0, rc, nc, rr, nr, ilamr, &
+        tend, dt, odt)
     endif 
     if (.not. tempo_cfgs%turn_off_micro_flag) then
       call ice_processes(rhof, rhof2, rho, w1d, temp, qv, qvsi, tcond, diffu, &
@@ -639,7 +640,7 @@ module module_mp_tempo_main
     ! cloud condensation
     if (.not. tempo_cfgs%turn_off_micro_flag .and. tempo_cfgs%cloud_condensation_flag) then
       call cloud_condensation(rho, temp, w1d, ssatw, lvap, tcond, diffu, lvt2, &
-        nwfa1d, nwfa, ncsave, qv, qvs, l_qc, rc, nc, tend, dt, odt)
+        present(nwfa1d), nwfa, ncsave, qv, qvs, l_qc, rc, nc, tend, dt, odt)
 
       !$acc loop vector
       do k = 1, nz
@@ -859,8 +860,10 @@ module module_mp_tempo_main
     ! after sedimentation freeze all cloud water below hgfrz temperature
     ! and melt all cloud ice above freezing
     if (.not. tempo_cfgs%turn_off_micro_flag) then
+      if (present(nc1d)) xncx = nc1d
       call freeze_cloud_melt_ice(temp=temp, rho=rho, ocp=ocp, lvap=lvap, &
-        qi1d=qi1d, ni1d=ni1d, qiten=qiten, niten=niten, qc1d=qc1d, nc1d=nc1d, &
+        qi1d=qi1d, ni1d=ni1d, qiten=qiten, niten=niten, qc1d=qc1d, &
+        has_nc1d=present(nc1d), nc1d=xncx, &
         qcten=qcten, ncten=ncten, tten=tten, ncsave=ncsave, dt=dt, odt=odt)
     endif 
 
@@ -2035,9 +2038,14 @@ module module_mp_tempo_main
 
   subroutine snow_fallspeed(rhof, l_qs, rs, prr_sml, smob, smoc, &
       rr, vtrr, dz1d, vt, vtboost, substeps_sedi, ktop_sedi, dt)
-    !$acc routine seq
+    !$acc routine vector
     !! calcules mass weighted fall speeds for snow
-    !! and optionally the substepping required and the top k-level of sedimentation
+    !! and the substepping required and the top k-level of sedimentation
+    !! (three passes, same values as the single top-down loop: speeds where there is snow
+    !! (vector), the levels without snow take the speed of the level above (seq, top
+    !! down), then ktop_sedi and substeps_sedi as max reductions; substeps_sedi and
+    !! ktop_sedi, optional before, are always passed: an absent optional argument to a
+    !! routine vector traps on the device (nvfortran))
     use module_mp_tempo_params, only : lam0, lam1, fv_s, kap0, kap1, mu_s, &
       cse, csg, av_s
 
@@ -2047,14 +2055,13 @@ module module_mp_tempo_main
     logical, dimension(:), intent(in) :: l_qs
     real(wp), dimension(:), intent(inout) :: vt
     real(dp), dimension(:), intent(in) :: smob, smoc, prr_sml
-    integer, intent(out), optional :: substeps_sedi, ktop_sedi
+    integer, intent(out) :: substeps_sedi, ktop_sedi
     real(wp) :: dz_by_vt, vts, sr
     real(dp) :: xds, mrat, ils1, ils2, t1_vts, t2_vts, t3_vts, t4_vts
-    integer :: k, nz
+    integer :: k, nz, ktop, nsub
 
     nz = size(l_qs)
-    if (present(ktop_sedi)) ktop_sedi = 1
-    if (present(substeps_sedi)) substeps_sedi = 1
+    !$acc loop vector private(xds, mrat, ils1, ils2, t1_vts, t2_vts, t3_vts, t4_vts, vts, sr)
     do k = nz, 1, -1
       if (rs(k) > r1) then
         xds = smoc(k) / smob(k)
@@ -2075,28 +2082,34 @@ module module_mp_tempo_main
         else
           vt(k) = vts*vtboost(k)
         endif
-      else
-        vt(k) = vt(k+1)
-      endif
-      if (vt(k) > 1.e-3_wp) then
-        if (present(ktop_sedi)) ktop_sedi = max(ktop_sedi, k)
-        dz_by_vt = dz1d(k) / vt(k)
-        if (present(substeps_sedi)) then
-          substeps_sedi = max(substeps_sedi, int(dt/dz_by_vt + 1._wp))
-        endif 
       endif
     enddo
-    if (present(ktop_sedi)) then
-      if (ktop_sedi == nz) ktop_sedi = nz-1
-    endif 
+    !$acc loop seq
+    do k = nz, 1, -1
+      if (.not. (rs(k) > r1)) vt(k) = vt(k+1)
+    enddo
+    ktop = 1
+    nsub = 1
+    !$acc loop vector private(dz_by_vt) reduction(max:ktop, nsub)
+    do k = nz, 1, -1
+      if (vt(k) > 1.e-3_wp) then
+        ktop = max(ktop, k)
+        dz_by_vt = dz1d(k) / vt(k)
+        nsub = max(nsub, int(dt/dz_by_vt + 1._wp))
+      endif
+    enddo
+    ktop_sedi = ktop
+    substeps_sedi = nsub
+    if (ktop_sedi == nz) ktop_sedi = nz-1
   end subroutine snow_fallspeed
 
 
   subroutine ice_fallspeed(rhof, l_qi, ri, ilami, dz1d, vt, vtn, &
     substeps_sedi, ktop_sedi, dt)
-    !$acc routine seq
+    !$acc routine vector
     !! calculates mass and number weighted fall speeds for ice
     !! and the substepping required and the top k-level of sedimentation
+    !! (three passes, same values as the single top-down loop: see snow_fallspeed)
     use module_mp_tempo_params, only : av_i, cig, oig2, bv_i
 
     real(wp), intent(in) :: dt    
@@ -2106,25 +2119,35 @@ module module_mp_tempo_main
     real(wp), dimension(:), intent(inout) :: vt, vtn
     integer, intent(out) :: substeps_sedi, ktop_sedi
     real(wp) :: dz_by_vt
-    integer :: k, nz
+    integer :: k, nz, ktop, nsub
 
     nz = size(l_qi)
-    ktop_sedi = 1
-    substeps_sedi = 1
+    !$acc loop vector
     do k = nz, 1, -1
       if (ri(k) > r1) then
         vt(k) = rhof(k)*av_i*cig(3)*oig2 * ilami(k)**bv_i
         vtn(k) = rhof(k)*av_i*cig(6)/cig(7) * ilami(k)**bv_i
-      else
+      endif
+    enddo
+    !$acc loop seq
+    do k = nz, 1, -1
+      if (.not. (ri(k) > r1)) then
         vt(k) = vt(k+1)
         vtn(k) = vtn(k+1)
       endif
+    enddo
+    ktop = 1
+    nsub = 1
+    !$acc loop vector private(dz_by_vt) reduction(max:ktop, nsub)
+    do k = nz, 1, -1
       if (vt(k) > 1.e-3_wp) then
-        ktop_sedi = max(ktop_sedi, k)
+        ktop = max(ktop, k)
         dz_by_vt = dz1d(k) / vt(k)
-        substeps_sedi = max(substeps_sedi, int(dt/dz_by_vt + 1._wp))
+        nsub = max(nsub, int(dt/dz_by_vt + 1._wp))
       endif
     enddo
+    ktop_sedi = ktop
+    substeps_sedi = nsub
     if (ktop_sedi == nz) ktop_sedi = nz-1 
   end subroutine ice_fallspeed
 
@@ -2166,17 +2189,21 @@ module module_mp_tempo_main
 
 
   subroutine cloud_condensation(rho, temp, w1d, ssatw, lvap, tcond, diffu, lvt2, &
-    nwfa1d, nwfa, ncsave, qv, qvs, l_qc, rc, nc, tend, dt, odt)
-    !$acc routine seq
+    has_nwfa1d, nwfa, ncsave, qv, qvs, l_qc, rc, nc, tend, dt, odt)
+    !$acc routine vector
     !! cloud condensation and evaporation
+    !! (has_nwfa1d: whether the caller has nwfa1d, an optional argument used only through
+    !! present(); ncsave, optional before, is always passed: an absent optional argument
+    !! to a routine vector traps on the device (nvfortran))
     use module_mp_tempo_params, only : eps, r1, t0, orv, pi, rho_w, nbc, &
-      tnc_wev, nt_c_min, nt_c_l
+      tnc_wev, nt_c_min
 
     real(wp), intent(in) :: dt, odt
     real(dp), dimension(:,:), intent(inout) :: tend
     real(wp), dimension(:), intent(in) :: rho, temp, w1d, ssatw, lvap, tcond, diffu, lvt2, &
       nwfa, qv, qvs, rc, nc
-    real(wp), dimension(:), intent(in), optional :: nwfa1d, ncsave
+    logical, intent(in) :: has_nwfa1d
+    real(wp), dimension(:), intent(in) :: ncsave
     logical, dimension(:), intent(in) :: l_qc
     real(wp) :: clap, fcd, dfcd, xrc, xnc, orho, tempc, otemp, &
       rvs, rvs_p, rvs_pp, gamsc, alphsc, xsat, t1_evap
@@ -2184,11 +2211,14 @@ module module_mp_tempo_main
     integer :: k, nz, n, idx_d, idx_n, idx_c
 
     nz = size(qv)
+    !$acc loop vector private(clap, fcd, dfcd, xrc, xnc, orho, tempc, otemp, rvs, rvs_p, &
+    !$acc   rvs_pp, gamsc, alphsc, xsat, t1_evap, dc_star, n, idx_d, idx_n, idx_c)
     do k = 1, nz
       if (abs(ssatw(k)) < eps) cycle ! RH = 100%
 
       orho = 1._wp/rho(k)
       clap = (qv(k)-qvs(k))/(1._wp + lvt2(k)*qvs(k))
+      !$acc loop seq
       do n = 1, 3
         fcd = qvs(k)*exp(lvt2(k)*clap) - qv(k) + clap
         dfcd = qvs(k)*lvt2(k)*exp(lvt2(k)*clap) + 1._wp
@@ -2202,12 +2232,10 @@ module module_mp_tempo_main
         tend(k, i_prw_vcd) = clap*odt
 
         if (clap > eps) then ! condensation
-          if (present(nwfa1d)) then
+          if (has_nwfa1d) then
             xnc = max(nt_c_min, activate_cloud_number(temp(k), w1d(k), nwfa(k)))
-          elseif (present(ncsave)) then
-            xnc = ncsave(k)
           else
-            xnc = nt_c_l
+            xnc = ncsave(k)
           endif
           tend(k, i_pnc_wcd) = 0.5_wp*(xnc-nc(k) + abs(xnc-nc(k)))*odt*orho
         elseif (l_qc(k) .and. ssatw(k) < -1.e-6_wp .and. clap < -eps) then ! evaporation
@@ -2314,19 +2342,23 @@ module module_mp_tempo_main
 
 
   subroutine freeze_cloud_melt_ice(temp, rho, ocp, lvap, qi1d, ni1d, qiten, niten, &
-    qc1d, nc1d, qcten, ncten, tten, ncsave, dt, odt)
-    !$acc routine seq
+    qc1d, has_nc1d, nc1d, qcten, ncten, tten, ncsave, dt, odt)
+    !$acc routine vector
     ! freezes all cloud water and melts all cloud ice instantly given the temperature
-    use module_mp_tempo_params, only : t0, lfus, lsub, hgfrz, nt_c_l
+    ! (has_nc1d replaces an optional nc1d, read only when it is set; ncsave, optional
+    ! before, is always passed: an absent optional argument to a routine vector traps on the device (nvfortran))
+    use module_mp_tempo_params, only : t0, lfus, lsub, hgfrz
 
     real(wp), intent(in) :: dt, odt
     real(wp), dimension(:), intent(in) :: temp, rho, ocp, lvap, qi1d, ni1d, qc1d
     real(wp), dimension(:), intent(inout) :: qiten, niten, qcten, ncten, tten
-    real(wp), dimension(:), intent(in), optional :: nc1d, ncsave
+    logical, intent(in) :: has_nc1d
+    real(wp), dimension(:), intent(in) :: nc1d, ncsave
     real(wp) :: xri, xrc, lfus2, xnc
     integer :: k, nz
 
     nz = size(temp)
+    !$acc loop vector private(xri, xrc, lfus2, xnc)
     do k = 1, nz
       ! instantly melt all cloud ice
       xri = max(0._wp, qi1d(k)+qiten(k)*dt)
@@ -2341,12 +2373,10 @@ module module_mp_tempo_main
       xrc = max(0._wp, qc1d(k)+qcten(k)*dt)
       if ((temp(k) < hgfrz) .and. (xrc > 0._wp)) then
         lfus2 = lsub - lvap(k)
-        if (present(nc1d)) then
+        if (has_nc1d) then
           xnc = nc1d(k) + ncten(k)*dt
-        elseif (present(ncsave)) then
-          xnc = ncsave(k)/rho(k) + ncten(k)*dt
         else
-          xnc = nt_c_l/rho(k) + ncten(k)*dt
+          xnc = ncsave(k)/rho(k) + ncten(k)*dt
         endif
         qiten(k) = qiten(k) + xrc*odt
         niten(k) = niten(k) + xnc*odt
@@ -2554,7 +2584,7 @@ module module_mp_tempo_main
 
   subroutine riming(temp, rhof, visco, l_qc, rc, nc, ilamc, mvd_c, &
     l_qs, rs, smo0, smob, smoc, smoe, vtboost, l_qg, rg, ng, ilamg, idx, tend, odt)
-    !$acc routine seq
+    !$acc routine vector
     !! snow and graupel riming
     use module_mp_tempo_params, only : d0c, d0s, nbs, ds, t_efsw, t1_qs_qc, &
       r_g, bm_g, mu_g, av_g, cgg, ogg3, bv_g, rho_w, t0, d0g, pi, cge, ogg2, &
@@ -2576,6 +2606,8 @@ module module_mp_tempo_main
     integer :: k, nz, idxs, nu_c
 
     nz = size(l_qc)
+    !$acc loop vector private(xds, xdg, n0_g, lamc, ef_sw, vtg, stoke_g, const_ri, tempc, &
+    !$acc   rime_dens, ef_gw, t1_qg_qc, r_frac, g_frac, vts, tf, snow_dens_frac, idxs, nu_c)
     do k = 1, nz
       tempc = temp(k) - t0
       vtboost(k) = 1._wp
@@ -2841,7 +2873,7 @@ module module_mp_tempo_main
 
   subroutine rain_snow_rain_graupel(temp, l_qr, rr, nr, ilamr, l_qs, rs, &
       l_qg, rg, ng, ilamg, idx, tend, odt)
-    !$acc routine seq
+    !$acc routine vector
     !! calculates rain-snow and rain-graupel collection
     use module_mp_tempo_params, only : t0, r_r, r_s, r_g, rho_i, rho_g, meters3_to_liters, &
       tmr_racs2, tcr_sacr2, tmr_racs1, tcr_sacr1, tms_sacr1, tcs_racs1, &
@@ -2858,6 +2890,7 @@ module module_mp_tempo_main
       idx_g, idx_g1
 
     nz = size(l_qg)
+    !$acc loop vector private(idx_r, idx_r1, idx_s, idx_t, idx_g, idx_g1)
     do k = 1, nz
       if (l_qr(k) .and. l_qs(k)) then
         if (rr(k) >= r_r(1) .and. rs(k) >= r_s(1)) then
@@ -2933,9 +2966,11 @@ module module_mp_tempo_main
 
 
   subroutine ice_nucleation(temp, rho, w1d, qv, qvsi, ssati, ssatw, &
-      nwfa1d, nifa1d, nwfa, nifa, ni, smo0, rc, nc, rr, nr, ilamr, tend, dt, odt)
-    !$acc routine seq
+      has_nwfa1d, has_nifa1d, nwfa, nifa, ni, smo0, rc, nc, rr, nr, ilamr, tend, dt, odt)
+    !$acc routine vector
     !! ice nulceation
+    !! (has_nwfa1d/has_nifa1d: whether the caller has nwfa1d/nifa1d, which were optional
+    !! arguments used only through present(); an absent optional argument to a routine vector traps on the device (nvfortran))
     use module_mp_tempo_params, only : r_r, r_c, hgfrz, rho_i, xm0i, &
       tpg_qrfz, tpi_qrfz, tni_qrfz, tnr_qrfz, tpi_qcfz, tni_qcfz, &
       demott_nuc_ssati, eps, icenuc_max, tno, ato, max_ni, meters3_to_liters, &
@@ -2946,17 +2981,19 @@ module module_mp_tempo_main
     real(wp), dimension(:), intent(in) :: qv, temp, rho, qvsi, rr, nr, rc, nc, w1d, &
       ssati, ssatw, ni, nwfa, nifa
     real(dp), dimension(:), intent(in) :: ilamr, smo0
-    real(wp), dimension(:), intent(in), optional :: nwfa1d, nifa1d
+    logical, intent(in) :: has_nwfa1d, has_nifa1d
     real(wp) :: rate_max, tempc, xni, xnc
     integer :: k, nz, idx_in, idx_r, idx_r1, idx_tc, idx_c, idx_n
 
     nz = size(qv)
+    !$acc loop vector private(rate_max, tempc, xni, xnc, idx_in, idx_r, idx_r1, idx_tc, &
+    !$acc   idx_c, idx_n)
     do k = 1, nz
       if (temp(k) < t0) then
         tempc = temp(k) - t0
         idx_tc = max(1, min(nint(-tempc), 45))
         rate_max = (qv(k)-qvsi(k))*rho(k)*odt*0.999_wp
-        if (present(nifa1d)) then
+        if (has_nifa1d) then
           xni = demott_nucleation(tempc, rho(k), nifa(k))
         else  
           xni = 1._wp * 1000._wp ! 1 / Liter
@@ -3000,7 +3037,7 @@ module module_mp_tempo_main
         !> [DeMott et al. (2010)](https://doi.org/10.1073/pnas.0910818107)
         if ((ssati(k) >= demott_nuc_ssati) .or. (ssatw(k) > eps &
             .and. tempc < demott_nuc_tempc)) then
-          if (present(nifa1d)) then
+          if (has_nifa1d) then
             xnc = demott_nucleation(tempc, rho(k), nifa(k))
           else
             xnc = min(icenuc_max, tno*exp(ato*(t0-temp(k))))
@@ -3013,7 +3050,7 @@ module module_mp_tempo_main
         !>
         !> freezing of aqueous aerosols is based on [Koop et al. (2000)](https://doi.org/10.1038/35020537)
         xni = smo0(k)+ni(k) + (tend(k, i_pni_rfz)+tend(k, i_pni_wfz)+tend(k, i_pni_inu))*dt
-        if (present(nwfa1d)) then
+        if (has_nwfa1d) then
           if ((xni <= max_ni) .and.(temp(k) < 238._wp) .and. (ssati(k) >= 0.4_wp)) then
             xnc = koop_nucleation(temp(k), ssatw(k), nwfa(k), dt)
             tend(k, i_pni_iha) = xnc*odt
@@ -3067,7 +3104,7 @@ module module_mp_tempo_main
 
 
   subroutine get_t1_subl(rho, temp, qvsi, tcond, diffu, ssati, t1_subl)
-    !$acc routine seq
+    !$acc routine vector
     !! calculations thermodynamic term used in depositional growth and melting
     use module_mp_tempo_params, only : t0, bm_i, mu_i, lsub, orv, &
       pi, c_sqrd, c_cube, d0s, ntb_i, r_s, ef_si, r_r, fv_r, ef_ri, &
@@ -3079,6 +3116,7 @@ module module_mp_tempo_main
     integer :: k, nz
 
     nz = size(rho)
+    !$acc loop vector private(otemp, rvs, rvs_p, rvs_pp, gamsc, alphsc, xsat)
     do k = 1, nz
       otemp = 1._wp/temp(k)
       rvs = rho(k)*qvsi(k)
@@ -3100,7 +3138,7 @@ module module_mp_tempo_main
   subroutine ice_processes(rhof, rhof2, rho, w1d, temp, qv, qvsi, tcond, diffu, &
     vsc2, ssati, l_qi, ri, ni, ilami, l_qs, rs, smoe, smof, smo1, rr, nr, ilamr, &
     mvd_r, l_qg, rg, ng, ilamg, idx, tend, odt, t1_subl)
-    !$acc routine seq
+    !$acc routine vector
     !! ice processes including cloud ice depositional growth, conversion of cloud ice
     !! to snow, snow collecting cloud ice, rain collecting cloud ice, snow depositional growth, 
     !! and graupel sublimation
@@ -3127,6 +3165,8 @@ module module_mp_tempo_main
     t1_subl = 0._wp
     call get_t1_subl(rho, temp, qvsi, tcond, diffu, ssati, t1_subl)
 
+    !$acc loop vector private(xdi, xmi, oxmi, c_snow, rate_max, otemp, rvs, t2_qg_sd, &
+    !$acc   lami, lamr, n0_r, n0_g, idx_i, idx_i1)
     do k = 1, nz
       otemp = 1._wp/temp(k)
       rvs = rho(k)*qvsi(k)
@@ -3231,7 +3271,7 @@ module module_mp_tempo_main
 
   subroutine melting(rhof2, rho, temp, qvsi, tcond, diffu, vsc2, ssati, &
     delqvs, l_qs, rs, smof, smo0, smo1, l_qg, rg, ng, ilamg, idx, tend, dt, odt, t1_subl)
-    !$acc routine seq
+    !$acc routine vector
     !! melting of snow and graupel  
     use module_mp_tempo_params, only : t0, bm_i, mu_i, pi, c_sqrd, c_cube, d0s, &
       ntb_i, r_s, ef_si, r_r, fv_r, ef_ri, rho_i, t1_qs_sd, t2_qs_sd, eps, &
@@ -3255,6 +3295,8 @@ module module_mp_tempo_main
     t1_subl = 0._wp
     call get_t1_subl(rho, temp, qvsi, tcond, diffu, ssati, t1_subl)
 
+    !$acc loop vector private(tempc, otemp, rvs, melt_f, t2_qg_me, t2_qg_sd, n0_g, &
+    !$acc   n0_melt, lamg)
     do k = 1, nz
       otemp = 1._wp/temp(k)
       tempc = temp(k) - t0
@@ -3335,7 +3377,7 @@ module module_mp_tempo_main
   subroutine aerosol_scavenging(temp, rho, rhof, visco, nwfa, nifa, &
     l_qr, nr, ilamr, mvd_r, l_qs, rs, smob, smoc, smoe, &
     l_qg, rg, ng, ilamg, idx, tend, odt)
-    !$acc routine seq
+    !$acc routine vector
     !! scavenging of aerosols by rain, snow, and graupel
     use module_mp_tempo_params, only : d0r, t1_qr_qc, fv_r, cre, &
       org2, r_s, t1_qs_qc, r_g, bm_g, mu_g, av_g, cge, cgg, pi, ogg2
@@ -3354,6 +3396,7 @@ module module_mp_tempo_main
     integer :: k, nz
 
     nz = size(l_qr)
+    !$acc loop vector private(ef_ra, ef_sa, ef_ga, t1_qg_qc, n0_r, xds, xdg, n0_g, lamr)
     do k = 1, nz
       if (l_qr(k) .and. mvd_r(k).gt. d0r) then
         ef_ra = aerosol_collection_efficiency(real(mvd_r(k), kind=dp), &
