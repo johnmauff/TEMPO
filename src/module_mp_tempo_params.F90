@@ -375,7 +375,28 @@ module module_mp_tempo_params
   real(table_dp), allocatable, dimension(:,:,:,:) :: tpi_qcfz, tni_qcfz !! cloud droplet freezing data arrays
   real(table_dp), allocatable, dimension(:,:,:,:) :: tpi_qrfz, tpg_qrfz, tni_qrfz, tnr_qrfz !! rain freezing data arrays
   real(dp), allocatable, dimension(:,:) :: tps_iaus, tni_iaus, tpi_ide !! cloud ice depositional growth and conversion to snow data array
-    
+
+  ! OpenACC: device copies of every module variable the microphysics reads (lists follow NCAR/TEMPO
+  ! PR #40). Each is set on the host, then pushed with an update device where it is set:
+  ! initialize_graupel_vars, initialize_parameters, initialize_bins_for_*, the compute_* and
+  ! qi_aut_qs routines (utils) and the read_table_* routines (driver). Host allocations of the
+  ! allocatable arrays also create their device copies.
+  !$acc declare create(rho_s, pi, t0, rho_w, lsub, lvap0, rv, rdry, roverrv, cp, r_uni, lfus, &
+  !$acc   rho_not, rho_not0, dim_nrhg, av_g, bv_g, am_i, am_r, am_g, olfus, orv, ar_volume, sc3, &
+  !$acc   d0i, xm0s, xm0g, obmi, obmr, oams, obms, ocms, oamg, ocmg, obmg)
+  !$acc declare create(cce, ccg, ocg1, ocg2, cie, cig, oig1, oig2, cre, crg, ore1, org1, org2, org3, &
+  !$acc   cse, csg, cge, cgg, oge1, ogg1, ogg2, ogg3)
+  !$acc declare create(t1_qr_qc, t1_qr_qi, t2_qr_qi, t1_qs_qc, t1_qs_qi, t1_qr_ev, t2_qr_ev, &
+  !$acc   t1_qs_sd, t2_qs_sd, t1_qs_me, t2_qs_me, t1_qg_sd, t1_qg_me)
+  !$acc declare create(nic2, nii2, nii3, nir2, nir3, nis2, nig2, nig3, niin2, nic1, &
+  !$acc   dc, dtc, di, dti, dr, dtr, ds, dts, dg, dtg, t_nc)
+  !$acc declare create(hbins, dhbins, sbins_radar, dsbins_radar, gbins_radar, dgbins_radar)
+  !$acc declare create(t_efrw, t_efsw, tpc_wev, tnc_wev, tnccn_act, tps_iaus, tni_iaus, tpi_ide)
+  !$acc declare create(tcg_racg, tmr_racg, tcr_gacr, tnr_racg, tnr_gacr)
+  !$acc declare create(tcs_racs1, tmr_racs1, tcs_racs2, tmr_racs2, tcr_sacr1, tms_sacr1, &
+  !$acc   tcr_sacr2, tms_sacr2, tnr_racs1, tnr_racs2, tnr_sacr1, tnr_sacr2)
+  !$acc declare create(tpi_qcfz, tni_qcfz, tpi_qrfz, tpg_qrfz, tni_qrfz, tnr_qrfz)
+
   ! -------------------------------------------------------------------------------------------------------
   ! -------------------------------------------------------------------------------------------------------
   contains
@@ -423,6 +444,7 @@ module module_mp_tempo_params
       bv_g(idx_bg1) = bv_g_old
       dim_nrhg = nrhg1
     endif
+    !$acc update device(av_g, bv_g, dim_nrhg)
   end subroutine initialize_graupel_vars
 
 
@@ -607,6 +629,16 @@ module module_mp_tempo_params
 
     ! melting of graupel
     t1_qg_me = pi * 4._wp * c_cube * olfus * 0.86_wp * cgg(10,1)
+
+    ! host-settable constants (a host may change pi, t0, ... before calling this routine)
+    ! and everything computed above
+    !$acc update device(rho_s, pi, t0, rho_w, lsub, lvap0, rv, rdry, roverrv, cp, r_uni, lfus, &
+    !$acc   rho_not, rho_not0, am_i, am_r, am_g, olfus, orv, ar_volume, sc3, &
+    !$acc   d0i, xm0s, xm0g, obmi, obmr, oams, obms, ocms, oamg, ocmg, obmg)
+    !$acc update device(cce, ccg, ocg1, ocg2, cie, cig, oig1, oig2, cre, crg, ore1, org1, org2, org3, &
+    !$acc   cse, csg, cge, cgg, oge1, ogg1, ogg2, ogg3)
+    !$acc update device(t1_qr_qc, t1_qr_qi, t2_qr_qi, t1_qs_qc, t1_qs_qi, t1_qr_ev, t2_qr_ev, &
+    !$acc   t1_qs_sd, t2_qs_sd, t1_qs_me, t2_qs_me, t1_qg_sd, t1_qg_me)
   end subroutine initialize_parameters
     
 
@@ -655,6 +687,8 @@ module module_mp_tempo_params
       highbin=3000.0_dp, bins=t_nc)
     t_nc = t_nc * 1.0e6_dp
     nic1 = real(log(t_nc(nbc)/t_nc(1)), kind=dp)
+    !$acc update device(nic2, nii2, nii3, nir2, nir3, nis2, nig2, nig3, niin2, nic1, &
+    !$acc   dc, dtc, di, dti, dr, dtr, ds, dts, dg, dtg, t_nc)
   end subroutine initialize_bins_for_tables
 
 
@@ -668,6 +702,7 @@ module module_mp_tempo_params
     if (.not. allocated(dhbins)) allocate(dhbins(nhbins), source=0._dp)
     call create_bins(numbins=nhbins, lowbin=lowbin, highbin=highbin, &
       bins=hbins, deltabins=dhbins)
+    !$acc update device(hbins, dhbins)
   end subroutine initialize_bins_for_hail_size
 
 
@@ -689,6 +724,7 @@ module module_mp_tempo_params
       ! bins of graupel (from 100 microns up to 5 cm)
     call create_bins(numbins=radar_bins, lowbin=lowbin, &
       highbin=g_highbin, bins=gbins_radar, deltabins=dgbins_radar)
+    !$acc update device(sbins_radar, dsbins_radar, gbins_radar, dgbins_radar)
   end subroutine initialize_bins_for_radar
 
 

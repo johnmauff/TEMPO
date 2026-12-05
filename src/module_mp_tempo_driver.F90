@@ -2,8 +2,8 @@ module module_mp_tempo_driver
   !! tempo driver that converts 3d model input to 1d arrays used by the main code
   !! also allocates and fills diagnostic arrays
   use module_mp_tempo_cfgs, only : ty_tempo_cfgs, ty_tempo_table_cfgs
-  use module_mp_tempo_params, only : wp, sp, dp
-  use module_mp_tempo_main, only : tempo_main, ty_tempo_main_diags
+  use module_mp_tempo_params, only : wp, sp, dp, nt_c_l, nt_c_o
+  use module_mp_tempo_main, only : tempo_main, tempo_main_column, ty_tempo_main_diags, n_tend
   use module_mp_tempo_utils, only : compute_efrw, compute_efsw, compute_drop_evap, qi_aut_qs
   use module_mp_tempo_ml, only : ty_tempo_ml_data, nc_ml_nodes, nc_ml_input, nc_ml_output, &
     nc_ml_trans_mean, nc_ml_trans_var, nc_ml_w00, nc_ml_w01, nc_ml_b00, nc_ml_b01, save_or_read_ml_data
@@ -78,6 +78,12 @@ module module_mp_tempo_driver
       if (present(semi_sedi_flag)) tempo_cfgs%semi_sedi_flag = semi_sedi_flag
       if (present(cloud_condensation_flag)) tempo_cfgs%cloud_condensation_flag = cloud_condensation_flag
       if (present(refl10cm_from_melting_flag)) tempo_cfgs%refl10cm_from_melting_flag = refl10cm_from_melting_flag
+#ifdef _OPENACC
+      ! the machine-learning cloud number (module_mp_tempo_ml) is not ported to the device yet
+      if (tempo_cfgs%ml_for_bl_nc_flag .or. tempo_cfgs%ml_for_nc_flag) then
+        error stop 'tempo_init() --- ML cloud number options are not supported in OpenACC builds'
+      endif
+#endif
 
       if (tempo_cfgs%verbose) then
         write(*,'(A)') 'tempo_init() --- TEMPO microphysics configuration options: '
@@ -281,6 +287,13 @@ module module_mp_tempo_driver
     real(wp), dimension(:), allocatable :: thten_lwrad1d
     real(wp), dimension(:), allocatable :: thten_swrad1d
 
+    ! column diagnostics filled by tempo_main; each column starts from the value the
+    ! corresponding tempo_diags array was reset to above, so a column without microphysics
+    ! (tempo_main returns early) copies back that value
+    real(wp), dimension(kts:kte) :: rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, &
+      re_cloud1d, re_ice1d, re_snow1d, max_hail_diameter1d, cloud_number_mixing_ratio1d
+    real(wp) :: nc_single_moment !! single-moment cloud number (used when nc is absent)
+
     integer :: i, j, k, nz
     logical :: use_temperature, is_first_step
 
@@ -404,6 +417,44 @@ module module_mp_tempo_driver
     endif 
 
     is_first_step = (itimestep == 1)
+#ifdef _OPENACC
+    ! tempo_main uses the machine-learning cloud number for boundary-layer clouds; not ported yet
+    if (present(qc_bl) .and. present(qcfrac_bl)) then
+      error stop 'tempo_run() --- qc_bl/qcfrac_bl (ML cloud number) are not supported in OpenACC builds'
+    endif
+#endif
+    nc_single_moment = tempo_cfgs%get_nc_val(val_land=nt_c_l, val_ocean=nt_c_o)
+
+#ifdef _OPENACC
+    ! device path: the same column loop as below, one gang per column (tempo_run_device);
+    ! it supports the argument sets CAM-SIMA passes
+    if (present(land_input)) then
+      error stop 'tempo_run() --- land_input is not supported in OpenACC builds'
+    endif
+    if (.not. ((present(nc) .eqv. present(nwfa)) .and. (present(nc) .eqv. present(nifa)))) then
+      error stop 'tempo_run() --- OpenACC builds need nc, nwfa and nifa all present or all absent'
+    endif
+    if (.not. (present(ng) .eqv. present(qb))) then
+      error stop 'tempo_run() --- OpenACC builds need ng and qb both present or both absent'
+    endif
+    call tempo_run_device(tempo_cfgs=tempo_cfgs, dt=dt, is_first_step=is_first_step, &
+      use_temperature=use_temperature, nc_single_moment=nc_single_moment, &
+      t=t, th=th, pii=pii, p=p, w=w, dz=dz, qv=qv, qc=qc, qr=qr, qi=qi, qs=qs, qg=qg, ni=ni, nr=nr, &
+      nc=nc, nwfa=nwfa, nifa=nifa, ng=ng, qb=qb, &
+      ims=ims, ime=ime, jms=jms, jme=jme, kms=kms, kme=kme, &
+      its=its, ite=ite, jts=jts, jte=jte, kts=kts, kte=kte, &
+      rain_precip=tempo_diags%rain_precip, ice_liquid_equiv_precip=tempo_diags%ice_liquid_equiv_precip, &
+      snow_liquid_equiv_precip=tempo_diags%snow_liquid_equiv_precip, &
+      graupel_liquid_equiv_precip=tempo_diags%graupel_liquid_equiv_precip, &
+      frozen_fraction=tempo_diags%frozen_fraction, frz_rain_precip=tempo_diags%frz_rain_precip, &
+      max_hail_diameter_sfc=tempo_diags%max_hail_diameter_sfc, &
+      max_hail_diameter_column=tempo_diags%max_hail_diameter_column, &
+      refl10cm=tempo_diags%refl10cm, re_cloud=tempo_diags%re_cloud, re_ice=tempo_diags%re_ice, &
+      re_snow=tempo_diags%re_snow, rain_med_vol_diam=tempo_diags%rain_med_vol_diam, &
+      graupel_med_vol_diam=tempo_diags%graupel_med_vol_diam, &
+      cloud_number_mixing_ratio=tempo_diags%cloud_number_mixing_ratio)
+    return
+#endif
 
     ! tempo driver code
     do j = jts, jte
@@ -447,6 +498,15 @@ module module_mp_tempo_driver
         ! land input
         if (present(land_input)) land1d = land_input(i,j)
 
+        rain_med_vol_diam1d = 0._wp
+        graupel_med_vol_diam1d = 0._wp
+        refl10cm1d = -35._wp
+        re_cloud1d = 0._wp
+        re_ice1d = 0._wp
+        re_snow1d = 0._wp
+        max_hail_diameter1d = 0._wp
+        cloud_number_mixing_ratio1d = 0._wp
+
         ! main call to the 1d tempo microphysics
         call tempo_main(tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
           qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, &
@@ -455,7 +515,12 @@ module module_mp_tempo_driver
           qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, qcfrac_bl1d=qcfrac_bl1d, &
           thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, &
           thten_lwrad1d=thten_lwrad1d, thten_swrad1d=thten_swrad1d, &
-          kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags)
+          kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
+          nc_single_moment=nc_single_moment, &
+          rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+          refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+          max_hail_diameter1d=max_hail_diameter1d, &
+          cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
           
         ! precipitation
         tempo_diags%rain_precip(i,j) = tempo_main_diags%rain_precip
@@ -465,31 +530,29 @@ module module_mp_tempo_driver
         tempo_diags%frozen_fraction(i,j) = tempo_main_diags%frozen_fraction
         tempo_diags%frz_rain_precip(i,j) = tempo_main_diags%frz_rain_precip
 
-        ! 3d diagnostics
-        if (allocated(tempo_diags%cloud_number_mixing_ratio) .and. allocated(tempo_main_diags%cloud_number_mixing_ratio)) then
-          tempo_diags%cloud_number_mixing_ratio(i,:,j) = tempo_main_diags%cloud_number_mixing_ratio
+        ! 3d diagnostics (tempo_main sets a column diagnostic only when its flag is on; the
+        ! effective radii need all three re flags)
+        if (allocated(tempo_diags%cloud_number_mixing_ratio) .and. tempo_cfgs%cloud_number_mixing_ratio_flag) then
+          tempo_diags%cloud_number_mixing_ratio(i,:,j) = cloud_number_mixing_ratio1d
         endif 
-        if (allocated(tempo_diags%rain_med_vol_diam) .and. allocated(tempo_main_diags%rain_med_vol_diam)) then
-          tempo_diags%rain_med_vol_diam(i,:,j) = tempo_main_diags%rain_med_vol_diam
+        if (allocated(tempo_diags%rain_med_vol_diam) .and. tempo_cfgs%rain_med_vol_diam_flag) then
+          tempo_diags%rain_med_vol_diam(i,:,j) = rain_med_vol_diam1d
         endif 
-        if (allocated(tempo_diags%graupel_med_vol_diam) .and. allocated(tempo_main_diags%graupel_med_vol_diam)) then
-          tempo_diags%graupel_med_vol_diam(i,:,j) = tempo_main_diags%graupel_med_vol_diam
+        if (allocated(tempo_diags%graupel_med_vol_diam) .and. tempo_cfgs%graupel_med_vol_diam_flag) then
+          tempo_diags%graupel_med_vol_diam(i,:,j) = graupel_med_vol_diam1d
         endif 
-        if (allocated(tempo_diags%re_cloud) .and. allocated(tempo_main_diags%re_cloud)) then
-          tempo_diags%re_cloud(i,:,j) = tempo_main_diags%re_cloud
+        if (tempo_cfgs%re_cloud_flag .and. tempo_cfgs%re_ice_flag .and. tempo_cfgs%re_snow_flag) then
+          if (allocated(tempo_diags%re_cloud)) tempo_diags%re_cloud(i,:,j) = re_cloud1d
+          if (allocated(tempo_diags%re_ice)) tempo_diags%re_ice(i,:,j) = re_ice1d
+          if (allocated(tempo_diags%re_snow)) tempo_diags%re_snow(i,:,j) = re_snow1d
         endif 
-        if (allocated(tempo_diags%re_ice) .and. allocated(tempo_main_diags%re_ice)) then
-          tempo_diags%re_ice(i,:,j) = tempo_main_diags%re_ice
-        endif 
-        if (allocated(tempo_diags%re_snow) .and. allocated(tempo_main_diags%re_snow)) then
-          tempo_diags%re_snow(i,:,j) = tempo_main_diags%re_snow
-        endif 
-        if (allocated(tempo_diags%refl10cm) .and. allocated(tempo_main_diags%refl10cm)) then
-          tempo_diags%refl10cm(i,:,j) = tempo_main_diags%refl10cm
+        if (allocated(tempo_diags%refl10cm) .and. tempo_cfgs%refl10cm_flag) then
+          tempo_diags%refl10cm(i,:,j) = refl10cm1d
         endif
-        if (allocated(tempo_diags%max_hail_diameter_sfc) .and. allocated(tempo_diags%max_hail_diameter_column) .and. allocated(tempo_main_diags%max_hail_diameter)) then
-          tempo_diags%max_hail_diameter_sfc(i,j) = tempo_main_diags%max_hail_diameter(1)
-          tempo_diags%max_hail_diameter_column(i,j) = maxval(tempo_main_diags%max_hail_diameter)
+        if (allocated(tempo_diags%max_hail_diameter_sfc) .and. allocated(tempo_diags%max_hail_diameter_column) &
+          .and. tempo_cfgs%max_hail_diameter_flag) then
+          tempo_diags%max_hail_diameter_sfc(i,j) = max_hail_diameter1d(kts)
+          tempo_diags%max_hail_diameter_column(i,j) = maxval(max_hail_diameter1d)
         endif
 
         ! return variables to model
@@ -522,6 +585,348 @@ module module_mp_tempo_driver
   end subroutine tempo_run
 
 
+#ifdef _OPENACC
+  subroutine tempo_run_device(tempo_cfgs, dt, is_first_step, use_temperature, nc_single_moment, &
+    t, th, pii, p, w, dz, qv, qc, qr, qi, qs, qg, ni, nr, nc, nwfa, nifa, ng, qb, &
+    ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts, kte, &
+    rain_precip, ice_liquid_equiv_precip, snow_liquid_equiv_precip, graupel_liquid_equiv_precip, &
+    frozen_fraction, frz_rain_precip, max_hail_diameter_sfc, max_hail_diameter_column, &
+    refl10cm, re_cloud, re_ice, re_snow, rain_med_vol_diam, graupel_med_vol_diam, &
+    cloud_number_mixing_ratio)
+    !! tempo_run's column loop on the device: one gang per column, tempo_main_column (routine vector)
+    !! spreads its vertical loops over the gang's vector lanes. Gather, diagnostics and scatter
+    !! repeat the host loop in tempo_run statement for statement. Arguments already present on
+    !! the device (the caller's data region) are not copied; others are copied in and out here.
+    !! Supports: nc, nwfa, nifa all present or all absent; ng and qb both present or absent; no
+    !! land_input, no qc_bl/qcfrac_bl (tempo_run checks); the other optional tempo_run arguments
+    !! (qcfrac, qifrac, *ten_bl, thten_*rad) are not used by tempo_main and are not passed.
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    real(wp), intent(in) :: dt, nc_single_moment
+    logical, intent(in) :: is_first_step, use_temperature
+    integer, intent(in) :: ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts, kte
+    real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(inout), optional :: t, th
+    real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(in), optional :: pii
+    real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(in) :: p, w, dz
+    real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(inout) :: qv, qc, qr, qi, qs, qg, ni, nr
+    real(wp), dimension(ims:ime, kms:kme, jms:jme), intent(inout), optional :: nc, nwfa, nifa, ng, qb
+    real(wp), dimension(its:ite, jts:jte), intent(inout) :: rain_precip, ice_liquid_equiv_precip, &
+      snow_liquid_equiv_precip, graupel_liquid_equiv_precip, frozen_fraction, frz_rain_precip
+    real(wp), dimension(its:ite, jts:jte), intent(inout), optional :: max_hail_diameter_sfc, &
+      max_hail_diameter_column
+    real(wp), dimension(its:ite, kts:kte, jts:jte), intent(inout), optional :: refl10cm, re_cloud, &
+      re_ice, re_snow, rain_med_vol_diam, graupel_med_vol_diam, cloud_number_mixing_ratio
+
+    real(wp), dimension(kts:kte) :: t1d, p1d, qv1d, qc1d, qr1d, qi1d, qs1d, qg1d, ni1d, nr1d, w1d, dz1d
+    real(wp), dimension(kts:kte) :: nc1d, nwfa1d, nifa1d, ng1d, qb1d
+    real(wp), dimension(kts:kte) :: rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, &
+      re_cloud1d, re_ice1d, re_snow1d, max_hail_diameter1d, cloud_number_mixing_ratio1d
+    type(ty_tempo_main_diags) :: tempo_main_diags
+    logical :: aero, hail, do_cnmr, do_rmvd, do_gmvd, do_re, do_refl, do_hail
+    integer :: i, j, k
+    ! tempo_main_column's work arrays, gang-private: allocated once per launch by the OpenACC
+    ! runtime instead of from the device heap per column (as tempo_main's automatic arrays were)
+    real(wp), dimension(kts:kte) :: w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, &
+      w_qgten, w_qbten, w_niten, w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, &
+      w_pres, w_qv, w_rho, w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, &
+      w_ssati, w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
+      w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, w_xrx, &
+      w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost
+    logical, dimension(kts:kte) :: w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg
+    integer, dimension(kts:kte) :: w_idx_bg
+    real(dp), dimension(kts:kte) :: w_ilamc, w_ilami, w_ilamr, w_ilamg, w_smob, w_smo2, w_smo1, &
+      w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, w_smoz
+    real(wp), dimension(kts:kte+1) :: w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, &
+      w_vtrc, w_vtnc
+    real(dp), dimension(1:kte-kts+1, n_tend) :: w_tend
+    real(wp), dimension(kts:kte) :: w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, &
+      w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save
+    real(wp), dimension(kts:kte+1) :: w_sl_zi, w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi
+    real(wp), dimension(kts:kte+2) :: w_sl_za
+
+    aero = present(nc)
+    hail = present(ng)
+    ! the same conditions as the host loop (tempo_diags arrays are allocated iff their flag is on)
+    do_cnmr = present(cloud_number_mixing_ratio) .and. tempo_cfgs%cloud_number_mixing_ratio_flag
+    do_rmvd = present(rain_med_vol_diam) .and. tempo_cfgs%rain_med_vol_diam_flag
+    do_gmvd = present(graupel_med_vol_diam) .and. tempo_cfgs%graupel_med_vol_diam_flag
+    do_re = tempo_cfgs%re_cloud_flag .and. tempo_cfgs%re_ice_flag .and. tempo_cfgs%re_snow_flag .and. &
+      present(re_cloud) .and. present(re_ice) .and. present(re_snow)
+    do_refl = present(refl10cm) .and. tempo_cfgs%refl10cm_flag
+    do_hail = present(max_hail_diameter_sfc) .and. present(max_hail_diameter_column) .and. &
+      tempo_cfgs%max_hail_diameter_flag
+
+    ! data: present data is only reference-counted
+    !$acc enter data copyin(tempo_cfgs, p, w, dz, qv, qc, qr, qi, qs, qg, ni, nr)
+    if (use_temperature) then
+      !$acc enter data copyin(t)
+    else
+      !$acc enter data copyin(th, pii)
+    endif
+    if (aero) then
+      !$acc enter data copyin(nc, nwfa, nifa)
+    endif
+    if (hail) then
+      !$acc enter data copyin(ng, qb)
+    endif
+    !$acc enter data copyin(rain_precip, ice_liquid_equiv_precip, snow_liquid_equiv_precip, &
+    !$acc   graupel_liquid_equiv_precip, frozen_fraction, frz_rain_precip)
+    if (do_hail) then
+      !$acc enter data copyin(max_hail_diameter_sfc, max_hail_diameter_column)
+    endif
+    if (do_refl) then
+      !$acc enter data copyin(refl10cm)
+    endif
+    if (do_re) then
+      !$acc enter data copyin(re_cloud, re_ice, re_snow)
+    endif
+    if (do_rmvd) then
+      !$acc enter data copyin(rain_med_vol_diam)
+    endif
+    if (do_gmvd) then
+      !$acc enter data copyin(graupel_med_vol_diam)
+    endif
+    if (do_cnmr) then
+      !$acc enter data copyin(cloud_number_mixing_ratio)
+    endif
+
+    !$acc parallel loop gang collapse(2) default(present) &
+    !$acc   private(t1d, p1d, qv1d, qc1d, qr1d, qi1d, qs1d, qg1d, ni1d, nr1d, w1d, dz1d, &
+    !$acc     nc1d, nwfa1d, nifa1d, ng1d, qb1d, rain_med_vol_diam1d, graupel_med_vol_diam1d, &
+    !$acc     refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, max_hail_diameter1d, &
+    !$acc     cloud_number_mixing_ratio1d, tempo_main_diags, &
+    !$acc     w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
+    !$acc       w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
+    !$acc       w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
+    !$acc       w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, &
+    !$acc       w_rs, w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, &
+    !$acc       w_mvd_g, w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, &
+    !$acc       w_vtboost, w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, &
+    !$acc       w_ilamr, w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, &
+    !$acc       w_smog, w_ns, w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, &
+    !$acc       w_vtrc, w_vtnc, w_tend, &
+    !$acc       w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, w_sl_wi, w_sl_dza, &
+    !$acc       w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save)
+    do j = jts, jte
+      do i = its, ite
+        !$acc loop vector
+        do k = kts, kte
+          if (use_temperature) then
+            t1d(k) = t(i,k,j)
+          else
+            t1d(k) = th(i,k,j) * pii(i,k,j)
+          endif
+          p1d(k) = p(i,k,j)
+          w1d(k) = w(i,k,j)
+          dz1d(k) = dz(i,k,j)
+          qv1d(k) = qv(i,k,j)
+          qc1d(k) = qc(i,k,j)
+          qi1d(k) = qi(i,k,j)
+          qr1d(k) = qr(i,k,j)
+          qs1d(k) = qs(i,k,j)
+          qg1d(k) = qg(i,k,j)
+          ni1d(k) = ni(i,k,j)
+          nr1d(k) = nr(i,k,j)
+          if (aero) then
+            nwfa1d(k) = nwfa(i,k,j)
+            nifa1d(k) = nifa(i,k,j)
+            nc1d(k) = nc(i,k,j)
+          endif
+          if (hail) then
+            ng1d(k) = ng(i,k,j)
+            qb1d(k) = qb(i,k,j)
+          endif
+          rain_med_vol_diam1d(k) = 0._wp
+          graupel_med_vol_diam1d(k) = 0._wp
+          refl10cm1d(k) = -35._wp
+          re_cloud1d(k) = 0._wp
+          re_ice1d(k) = 0._wp
+          re_snow1d(k) = 0._wp
+          max_hail_diameter1d(k) = 0._wp
+          cloud_number_mixing_ratio1d(k) = 0._wp
+        enddo
+
+        ! main call to the 1d tempo microphysics, with the optional arrays the host loop passes
+        if (aero .and. hail) then
+          call tempo_main_column( &
+            w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
+              w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
+              w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
+              w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
+              w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, &
+              w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost, &
+              w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, w_ilamr, &
+              w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, &
+              w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, w_vtrc, w_vtnc, &
+              w_tend, w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, &
+              w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
+            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
+            qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, &
+            ni1d=ni1d, nr1d=nr1d, nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, &
+            t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+            kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
+            nc_single_moment=nc_single_moment, &
+            rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+            refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+            max_hail_diameter1d=max_hail_diameter1d, &
+            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
+        elseif (aero) then
+          call tempo_main_column( &
+            w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
+              w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
+              w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
+              w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
+              w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, &
+              w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost, &
+              w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, w_ilamr, &
+              w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, &
+              w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, w_vtrc, w_vtnc, &
+              w_tend, w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, &
+              w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
+            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
+            qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, &
+            ni1d=ni1d, nr1d=nr1d, nc1d=nc1d, nwfa1d=nwfa1d, nifa1d=nifa1d, &
+            t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+            kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
+            nc_single_moment=nc_single_moment, &
+            rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+            refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+            max_hail_diameter1d=max_hail_diameter1d, &
+            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
+        elseif (hail) then
+          call tempo_main_column( &
+            w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
+              w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
+              w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
+              w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
+              w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, &
+              w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost, &
+              w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, w_ilamr, &
+              w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, &
+              w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, w_vtrc, w_vtnc, &
+              w_tend, w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, &
+              w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
+            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
+            qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, &
+            ni1d=ni1d, nr1d=nr1d, ng1d=ng1d, &
+            t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+            kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
+            nc_single_moment=nc_single_moment, &
+            rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+            refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+            max_hail_diameter1d=max_hail_diameter1d, &
+            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
+        else
+          call tempo_main_column( &
+            w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
+              w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
+              w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
+              w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
+              w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, &
+              w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost, &
+              w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, w_ilamr, &
+              w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, &
+              w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, w_vtrc, w_vtnc, &
+              w_tend, w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, &
+              w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
+            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
+            qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, &
+            ni1d=ni1d, nr1d=nr1d, &
+            t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+            kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
+            nc_single_moment=nc_single_moment, &
+            rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+            refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+            max_hail_diameter1d=max_hail_diameter1d, &
+            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
+        endif
+
+        ! precipitation
+        rain_precip(i,j) = tempo_main_diags%rain_precip
+        ice_liquid_equiv_precip(i,j) = tempo_main_diags%ice_liquid_equiv_precip
+        snow_liquid_equiv_precip(i,j) = tempo_main_diags%snow_liquid_equiv_precip
+        graupel_liquid_equiv_precip(i,j) = tempo_main_diags%graupel_liquid_equiv_precip
+        frozen_fraction(i,j) = tempo_main_diags%frozen_fraction
+        frz_rain_precip(i,j) = tempo_main_diags%frz_rain_precip
+        if (do_hail) then
+          max_hail_diameter_sfc(i,j) = max_hail_diameter1d(kts)
+          max_hail_diameter_column(i,j) = maxval(max_hail_diameter1d)
+        endif
+
+        ! 3d diagnostics and return variables to model
+        !$acc loop vector
+        do k = kts, kte
+          if (do_cnmr) cloud_number_mixing_ratio(i,k,j) = cloud_number_mixing_ratio1d(k)
+          if (do_rmvd) rain_med_vol_diam(i,k,j) = rain_med_vol_diam1d(k)
+          if (do_gmvd) graupel_med_vol_diam(i,k,j) = graupel_med_vol_diam1d(k)
+          if (do_re) then
+            re_cloud(i,k,j) = re_cloud1d(k)
+            re_ice(i,k,j) = re_ice1d(k)
+            re_snow(i,k,j) = re_snow1d(k)
+          endif
+          if (do_refl) refl10cm(i,k,j) = refl10cm1d(k)
+          if (aero) then
+            nc(i,k,j) = nc1d(k)
+            nwfa(i,k,j) = nwfa1d(k)
+            nifa(i,k,j) = nifa1d(k)
+          endif
+          if (hail) then
+            ng(i,k,j) = ng1d(k)
+            qb(i,k,j) = qb1d(k)
+          endif
+          qv(i,k,j) = qv1d(k)
+          qc(i,k,j) = qc1d(k)
+          qi(i,k,j) = qi1d(k)
+          qr(i,k,j) = qr1d(k)
+          qs(i,k,j) = qs1d(k)
+          qg(i,k,j) = qg1d(k)
+          ni(i,k,j) = ni1d(k)
+          nr(i,k,j) = nr1d(k)
+          ! tempo main returns temperature (t1d), so convert to theta if needed
+          if (use_temperature) then
+            t(i,k,j) = t1d(k)
+          else
+            th(i,k,j) = t1d(k) / pii(i,k,j)
+          endif
+        enddo
+      enddo
+    enddo
+
+    if (do_cnmr) then
+      !$acc exit data copyout(cloud_number_mixing_ratio)
+    endif
+    if (do_gmvd) then
+      !$acc exit data copyout(graupel_med_vol_diam)
+    endif
+    if (do_rmvd) then
+      !$acc exit data copyout(rain_med_vol_diam)
+    endif
+    if (do_re) then
+      !$acc exit data copyout(re_cloud, re_ice, re_snow)
+    endif
+    if (do_refl) then
+      !$acc exit data copyout(refl10cm)
+    endif
+    if (do_hail) then
+      !$acc exit data copyout(max_hail_diameter_sfc, max_hail_diameter_column)
+    endif
+    !$acc exit data copyout(rain_precip, ice_liquid_equiv_precip, snow_liquid_equiv_precip, &
+    !$acc   graupel_liquid_equiv_precip, frozen_fraction, frz_rain_precip)
+    if (hail) then
+      !$acc exit data copyout(ng, qb)
+    endif
+    if (aero) then
+      !$acc exit data copyout(nc, nwfa, nifa)
+    endif
+    if (use_temperature) then
+      !$acc exit data copyout(t)
+    else
+      !$acc exit data copyout(th) delete(pii)
+    endif
+    !$acc exit data copyout(qv, qc, qr, qi, qs, qg, ni, nr) delete(tempo_cfgs, p, w, dz)
+  end subroutine tempo_run_device
+#endif
+
+
   subroutine tempo_aerosol_surface_emissions(dt, nwfa, nwfa2d, ims, ime, jms, jme, kms, kme, kts)
     !! adds aerosol surface emissions to the 3D field
     real(wp), intent(in) :: dt
@@ -530,6 +935,7 @@ module module_mp_tempo_driver
     real(wp), dimension(ims:ime, jms:jme), intent(in) :: nwfa2d
     integer :: i, j
 
+    !$acc parallel loop collapse(2) copy(nwfa) copyin(nwfa2d)
     do j = jms, jme
       do i = ims, ime
         nwfa(i,kts,j) = nwfa(i,kts,j) + nwfa2d(i,j) * dt
@@ -564,6 +970,7 @@ module module_mp_tempo_driver
     read(mp_unit) tpi_qcfz
     read(mp_unit) tni_qcfz
     close(unit=mp_unit)
+    !$acc update device(tpi_qrfz, tni_qrfz, tpg_qrfz, tnr_qrfz, tpi_qcfz, tni_qcfz)
   end subroutine read_table_freezewater
 
 
@@ -600,6 +1007,8 @@ module module_mp_tempo_driver
     read(mp_unit) tnr_sacr1
     read(mp_unit) tnr_sacr2
     close(unit=mp_unit)
+    !$acc update device(tcs_racs1, tmr_racs1, tcs_racs2, tmr_racs2, tcr_sacr1, tms_sacr1, &
+    !$acc   tcr_sacr2, tms_sacr2, tnr_racs1, tnr_racs2, tnr_sacr1, tnr_sacr2)
   end subroutine read_table_qr_acr_qs
 
 
@@ -628,6 +1037,7 @@ module module_mp_tempo_driver
     read(mp_unit) tnr_racg
     read(mp_unit) tnr_gacr
     close(unit=mp_unit)
+    !$acc update device(tcg_racg, tmr_racg, tcr_gacr, tnr_racg, tnr_gacr)
   end subroutine read_table_qr_acr_qg
 
 
@@ -655,6 +1065,7 @@ module module_mp_tempo_driver
     )
     read(mp_unit) tnccn_act
     close(unit=mp_unit)
+    !$acc update device(tnccn_act)
   end subroutine read_table_ccn
 
 

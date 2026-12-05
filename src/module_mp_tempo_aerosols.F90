@@ -12,68 +12,75 @@ module module_mp_tempo_aerosols
   contains
 
   subroutine init_water_friendly_aerosols(dz1d, nwfa)
+    !$acc routine seq
     !! sets water-friendly aerosols to an exponential profile
     !! if aerosol-aware = true and no initial condition
     !! is provided by the host model
     real(wp), dimension(:), intent(in) :: dz1d
     real(wp), dimension(:), intent(inout) :: nwfa
-    real(wp) :: hgt(size(dz1d))
+    ! height above the lowest level as a running sum (was an automatic hgt(size(dz1d)), a
+    ! device-heap allocation per call; the same additions in the same order)
+    real(wp) :: hgt1, hgtk
     real(wp) :: h_01, niccn3
     integer :: k, nz
     
     nz = size(dz1d)
-    hgt = 0._wp
-    do k = 2, nz
-      hgt(k) = hgt(k-1) + dz1d(k)
-    enddo
+    hgt1 = 0._wp
 
-    if(hgt(1) <= 1000.0_wp) then
+    if(hgt1 <= 1000.0_wp) then
       h_01 = 0.8_wp
-    elseif(hgt(1) >= 2500.0_wp) then
+    elseif(hgt1 >= 2500.0_wp) then
       h_01 = 0.01_wp
     else
-      h_01 = 0.8_wp*cos(hgt(1)*0.001_wp - 1.0_wp)
+      h_01 = 0.8_wp*cos(hgt1*0.001_wp - 1.0_wp)
     endif
     niccn3 = -1.0_wp*log(naccn1/naccn0)/h_01
-    nwfa(1) = naccn1+naccn0*exp(-((hgt(2)-hgt(1))/1000._wp)*niccn3)
+    hgtk = hgt1 + dz1d(2)
+    nwfa(1) = naccn1+naccn0*exp(-((hgtk-hgt1)/1000._wp)*niccn3)
+    hgtk = hgt1
     do k = 2, nz
-      nwfa(k) = naccn1+naccn0*exp(-((hgt(k)-hgt(1))/1000._wp)*niccn3)
+      hgtk = hgtk + dz1d(k)
+      nwfa(k) = naccn1+naccn0*exp(-((hgtk-hgt1)/1000._wp)*niccn3)
     enddo
   end subroutine init_water_friendly_aerosols
 
 
   subroutine init_ice_friendly_aerosols(dz1d, nifa)
+    !$acc routine seq
     !! sets ice-friendly aerosols to an exponential profile
     !! if aerosol-aware = true and no initial condition
     !! is provided by the host model
     real(wp), dimension(:), intent(in) :: dz1d
     real(wp), dimension(:), intent(inout) :: nifa
-    real(wp), dimension(:), allocatable :: hgt
+    ! height above the lowest level as a running sum (was an automatic hgt(size(dz1d)), a
+    ! device-heap allocation per call; the same additions in the same order)
+    real(wp) :: hgt1, hgtk
     real(wp) :: h_01, niin3
     integer :: k, nz
     
     nz = size(dz1d)
-    allocate(hgt(nz), source=0._wp)
-    do k = 2, nz
-      hgt(k) = hgt(k-1) + dz1d(k)
-    enddo
+    hgt1 = 0._wp
 
-    if(hgt(1) <= 1000.0_wp) then
+    if(hgt1 <= 1000.0_wp) then
       h_01 = 0.8_wp
-    elseif(hgt(1) >= 2500.0_wp) then
+    elseif(hgt1 >= 2500.0_wp) then
       h_01 = 0.01_wp
     else
-      h_01 = 0.8_wp*cos(hgt(1)*0.001_wp - 1.0_wp)
+      h_01 = 0.8_wp*cos(hgt1*0.001_wp - 1.0_wp)
     endif
     niin3 = -1.0_wp*log(nain1/nain0)/h_01
-    nifa(1) = nain1+nain0*exp(-((hgt(2)-hgt(1))/1000._wp)*niin3)
+    hgtk = hgt1 + dz1d(2)
+    nifa(1) = nain1+nain0*exp(-((hgtk-hgt1)/1000._wp)*niin3)
+    hgtk = hgt1
     do k = 2, nz
-      nifa(k) = nain1+nain0*exp(-((hgt(k)-hgt(1))/1000._wp)*niin3)
+      hgtk = hgtk + dz1d(k)
+      nifa(k) = nain1+nain0*exp(-((hgtk-hgt1)/1000._wp)*niin3)
     enddo
   end subroutine init_ice_friendly_aerosols
 
 
   function aerosol_collection_efficiency(d, da, visc, rhoa, temp, species) result(eff_a)
+    !$acc routine seq
     !! computes aerosol collection efficiency for precipitation scavenging
     !! from [Wang et al. (2010)](https://doi.org/10.5194/acp-10-5685-2010)
     use module_mp_tempo_params, only : rho_w, rho_s, av_s, bv_s, &

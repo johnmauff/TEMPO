@@ -12,6 +12,7 @@ module module_mp_tempo_diags
 
   subroutine effective_radius(temp, l_qc, nc, ilamc, l_qi, ilami, l_qs, rs, &
     re_qc, re_qi, re_qs)
+    !$acc routine seq
     !! effective radius values for cloud water, cloud ice and snow
     !!
     !! \(r_{e} = 0.5\frac{\int_0^\infty D^{3}n(D)dD}{\int_0^\infty D^2n(D)dD}\)
@@ -58,7 +59,8 @@ module module_mp_tempo_diags
 
   subroutine reflectivity_10cm(refl10cm_from_melting_flag, &
     temp, l_qr, rr, nr, ilamr, l_qs, rs, smoc, smob, smoz, &
-    l_qg, rg, ng, idx, ilamg, dbz)
+    l_qg, rg, ng, idx, ilamg, dbz, ze_rain, ze_snow, ze_graupel)
+    !$acc routine seq
     !! 10-cm radar reflectivity
     !! 
     !! contributions from melting snow and graupel are optionally included
@@ -72,7 +74,8 @@ module module_mp_tempo_diags
     real(dp), dimension(:), intent(in) :: ilamr, smoc, smob, smoz, ilamg
     integer, dimension(:), intent(in) :: idx
     real(wp), dimension(:), intent(out) :: dbz
-    real(wp) :: ze_rain(size(temp)), ze_snow(size(temp)), ze_graupel(size(temp))
+    ! work arrays (size(temp)), passed in: an automatic array is a device-heap allocation per call
+    real(wp), dimension(:), intent(inout) :: ze_rain, ze_snow, ze_graupel
     real(dp) :: n0_r, lamr, n0_g
     integer :: k, nz, k_melt
 
@@ -122,6 +125,7 @@ module module_mp_tempo_diags
 
 
   function find_melting_level(temp, l_qr, l_qs, l_qg) result(k_melt)
+    !$acc routine seq
     !! finds the melting level
     use module_mp_tempo_params, only : t0
 
@@ -142,6 +146,7 @@ module module_mp_tempo_diags
 
   
   function complex_water_ray(lambda, t) result(refractive_index)
+    !$acc routine seq
     use module_mp_tempo_params, only : pi
     !! complex refractive index of water
     !! from [Ray (1972)](https://doi.org/10.1364/AO.11.001836)
@@ -173,6 +178,7 @@ module module_mp_tempo_diags
 
 
   function complex_ice_maetzler(lambda, t) result(refractive_index)
+    !$acc routine seq
     !! complex refractive index of ice from
     !! [Maetzler (1998)](https://doi.org/10.1007/978-94-011-5252-5_10)
     !! calculated as function of temperature t [Celsius] (valid from -250 to 0)
@@ -202,6 +208,7 @@ module module_mp_tempo_diags
 
 
   function reflectivity_from_melting_graupel(rg, ng, ilamg, idx, rr) result(ze_graupel)
+    !$acc routine seq
     !! calculates radar reflectivity from melting graupel using binned approach
     !!
     !! original credit: Ulrich Blahak and G. Thompson
@@ -253,6 +260,7 @@ module module_mp_tempo_diags
 
 
   function reflectivity_from_melting_snow(rs, smob, smoc, rr) result(ze_snow)
+    !$acc routine seq
     !! calculates radar reflectivity from melting snow using binned approach
     !!
     !! original credit: Ulrich Blahak and G. Thompson
@@ -308,6 +316,7 @@ module module_mp_tempo_diags
 
   subroutine rayleigh_soak_wetgraupel(x_g, a_geo, b_geo, fmelt, lambda_radar, &
     meltratio_outside, m_w, m_i, backscatter)
+    !$acc routine seq
     !! calculates backscatter cross section of wet snow or graupel
     !! using Maxwell-Garnett mixing formula and Rayleigh approximation
     !!
@@ -396,6 +405,7 @@ module module_mp_tempo_diags
 
 
   subroutine max_hail_diam(rho, rg, ng, ilamg, idx, max_hail_diameter)
+    !$acc routine seq
     !! estimates maximmum hail diameter [mm] using a binned approach
     !! 
     !! see [Jensen et al. (2023)](https://doi.org/10.1175/MWR-D-21-0319.1)
@@ -439,6 +449,7 @@ module module_mp_tempo_diags
 
 
   subroutine freezing_rain(temp, rain_precip, cloud_precip, frz_rain)
+    !$acc routine seq
     !! estimates freezing rain/drizzle accumulation
     use module_mp_tempo_params, only : t0
 
