@@ -7,6 +7,7 @@ module module_mp_tempo_diags
   private
   
   public :: reflectivity_10cm, effective_radius, max_hail_diam, freezing_rain
+  public :: reflectivity_10cm_col ! internal: work arrays passed in (tempo_main_column)
 
   contains 
 
@@ -58,7 +59,7 @@ module module_mp_tempo_diags
   end subroutine effective_radius
 
 
-  subroutine reflectivity_10cm(refl10cm_from_melting_flag, &
+  subroutine reflectivity_10cm_col(nz, refl10cm_from_melting_flag, &
     temp, l_qr, rr, nr, ilamr, l_qs, rs, smoc, smob, smoz, &
     l_qg, rg, ng, idx, ilamg, dbz, ze_rain, ze_snow, ze_graupel)
     !$acc routine vector
@@ -68,25 +69,25 @@ module module_mp_tempo_diags
     !!
     !! \(Z_{e} = \int_0^\infty D^{6}n(D)dD\) and \(dbz = 10*log10(Z_{e}*1\times 10^{18})\)
     use module_mp_tempo_params, only : pi, org2, cre, crg, am_s, am_g, cge, cgg, ogg2
+    integer, intent(in) :: nz !! number of vertical levels (explicit-shape dummies: no descriptors)
 
     logical, intent(in) :: refl10cm_from_melting_flag
-    logical, dimension(:), intent(in) :: l_qr, l_qs, l_qg
-    real(wp), dimension(:), intent(in) :: temp, rg, ng, rr, nr, rs
-    real(dp), dimension(:), intent(in) :: ilamr, smoc, smob, smoz, ilamg
-    integer, dimension(:), intent(in) :: idx
-    real(wp), dimension(:), intent(out) :: dbz
+    logical, dimension(nz), intent(in) :: l_qr, l_qs, l_qg
+    real(wp), dimension(nz), intent(in) :: temp, rg, ng, rr, nr, rs
+    real(dp), dimension(nz), intent(in) :: ilamr, smoc, smob, smoz, ilamg
+    integer, dimension(nz), intent(in) :: idx
+    real(wp), dimension(nz), intent(out) :: dbz
     ! work arrays (size(temp)), passed in: an automatic array is a device-heap allocation per call
-    real(wp), dimension(:), intent(inout) :: ze_rain, ze_snow, ze_graupel
+    real(wp), dimension(nz), intent(inout) :: ze_rain, ze_snow, ze_graupel
     real(dp) :: n0_r, lamr, n0_g
-    integer :: k, nz, k_melt
+    integer :: k, k_melt
 
-    nz = size(temp)
     ze_rain = 1.e-22_wp
     ze_snow = 1.e-22_wp
     ze_graupel = 1.e-22_wp
 
     if (refl10cm_from_melting_flag) then
-      k_melt = find_melting_level(temp, l_qr, l_qs, l_qg)
+      k_melt = find_melting_level(nz, temp, l_qr, l_qs, l_qg)
     endif
 
     !$acc loop vector private(n0_r, lamr, n0_g)
@@ -123,20 +124,38 @@ module module_mp_tempo_diags
       endif
       dbz(k) = max(-35._wp, 10._wp*real(log10((ze_rain(k)+ze_snow(k)+ze_graupel(k))*1.e18_dp), kind=wp))
     enddo
+  end subroutine reflectivity_10cm_col
+
+
+  subroutine reflectivity_10cm(refl10cm_from_melting_flag, &
+    temp, l_qr, rr, nr, ilamr, l_qs, rs, smoc, smob, smoz, &
+    l_qg, rg, ng, idx, ilamg, dbz)
+    !! 10-cm radar reflectivity: v3.1.2 interface, kept for external callers; calls
+    !! reflectivity_10cm_col with automatic work arrays
+    logical, intent(in) :: refl10cm_from_melting_flag
+    logical, dimension(:), intent(in) :: l_qr, l_qs, l_qg
+    real(wp), dimension(:), intent(in) :: temp, rg, ng, rr, nr, rs
+    real(dp), dimension(:), intent(in) :: ilamr, smoc, smob, smoz, ilamg
+    integer, dimension(:), intent(in) :: idx
+    real(wp), dimension(:), intent(out) :: dbz
+    real(wp) :: ze_rain(size(temp)), ze_snow(size(temp)), ze_graupel(size(temp))
+
+    call reflectivity_10cm_col(size(temp), refl10cm_from_melting_flag, temp, l_qr, rr, nr, ilamr, &
+      l_qs, rs, smoc, smob, smoz, l_qg, rg, ng, idx, ilamg, dbz, ze_rain, ze_snow, ze_graupel)
   end subroutine reflectivity_10cm
 
 
-  function find_melting_level(temp, l_qr, l_qs, l_qg) result(k_melt)
+  function find_melting_level(nz, temp, l_qr, l_qs, l_qg) result(k_melt)
     !$acc routine seq
     !! finds the melting level
     use module_mp_tempo_params, only : t0
+    integer, intent(in) :: nz !! number of vertical levels (explicit-shape dummies: no descriptors)
 
-    real(wp), dimension(:), intent(in) :: temp
-    logical, dimension(:), intent(in) :: l_qr, l_qs, l_qg
-    integer :: k, nz
+    real(wp), dimension(nz), intent(in) :: temp
+    logical, dimension(nz), intent(in) :: l_qr, l_qs, l_qg
+    integer :: k
     integer :: k_melt
 
-    nz = size(l_qr)
     k_melt = 1
     kloop: do k = nz-1, 1, -1
       if ((temp(k) > t0) .and. l_qr(k) .and. (l_qs(k+1) .or. l_qg(k+1))) then

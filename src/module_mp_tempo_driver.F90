@@ -3,7 +3,7 @@ module module_mp_tempo_driver
   !! also allocates and fills diagnostic arrays
   use module_mp_tempo_cfgs, only : ty_tempo_cfgs, ty_tempo_table_cfgs
   use module_mp_tempo_params, only : wp, sp, dp, nt_c_l, nt_c_o
-  use module_mp_tempo_main, only : tempo_main, tempo_main_column, ty_tempo_main_diags, n_tend
+  use module_mp_tempo_main, only : tempo_main_host, tempo_main_column, ty_tempo_column_diags, n_tend
   use module_mp_tempo_utils, only : compute_efrw, compute_efsw, compute_drop_evap, qi_aut_qs
   use module_mp_tempo_ml, only : ty_tempo_ml_data, nc_ml_nodes, nc_ml_input, nc_ml_output, &
     nc_ml_trans_mean, nc_ml_trans_var, nc_ml_w00, nc_ml_w01, nc_ml_b00, nc_ml_b01, save_or_read_ml_data
@@ -298,7 +298,7 @@ module module_mp_tempo_driver
     integer :: i, j, k, nz
     logical :: use_temperature, is_first_step
 
-    type(ty_tempo_main_diags) :: tempo_main_diags
+    type(ty_tempo_column_diags) :: tempo_main_diags
     type(ty_tempo_driver_diags), intent(inout) :: tempo_diags
 
     nz = kte - kts + 1
@@ -528,7 +528,7 @@ module module_mp_tempo_driver
         cloud_number_mixing_ratio1d = 0._wp
 
         ! main call to the 1d tempo microphysics
-        call tempo_main(tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
+        call tempo_main_host(tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
           qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, &
           ni1d=ni1d, nr1d=nr1d, nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, &
           w1d=w1d, dz1d=dz1d, land1d=land1d, &
@@ -678,7 +678,7 @@ module module_mp_tempo_driver
     real(wp), dimension(kts:kte) :: nc1d, nwfa1d, nifa1d, ng1d, qb1d
     real(wp), dimension(kts:kte) :: rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, &
       re_cloud1d, re_ice1d, re_snow1d, max_hail_diameter1d, cloud_number_mixing_ratio1d
-    type(ty_tempo_main_diags) :: tempo_main_diags
+    type(ty_tempo_column_diags) :: tempo_main_diags
     logical :: aero, hail, do_cnmr, do_rmvd, do_gmvd, do_re, do_refl, do_hail
     logical :: do_rec, do_rei, do_res
     integer :: i, j, k
@@ -701,6 +701,7 @@ module module_mp_tempo_driver
       w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save
     real(wp), dimension(kts:kte+1) :: w_sl_zi, w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi
     real(wp), dimension(kts:kte+2) :: w_sl_za
+    logical :: w_has_micro
 
     aero = present(nc)
     hail = present(ng)
@@ -753,7 +754,8 @@ module module_mp_tempo_driver
     !$acc       w_smog, w_ns, w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, &
     !$acc       w_vtrc, w_vtnc, w_tend, &
     !$acc       w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, w_sl_wi, w_sl_dza, &
-    !$acc       w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save)
+    !$acc       w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
+    !$acc       w_has_micro)
     do j = jts, jte
       do i = its, ite
         !$acc loop vector
@@ -816,7 +818,7 @@ module module_mp_tempo_driver
             rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
             refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
             max_hail_diameter1d=max_hail_diameter1d, &
-            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
+            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=w_has_micro)
         elseif (aero) then
           call tempo_main_column( &
             w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
@@ -839,7 +841,7 @@ module module_mp_tempo_driver
             rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
             refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
             max_hail_diameter1d=max_hail_diameter1d, &
-            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
+            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=w_has_micro)
         elseif (hail) then
           call tempo_main_column( &
             w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
@@ -862,7 +864,7 @@ module module_mp_tempo_driver
             rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
             refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
             max_hail_diameter1d=max_hail_diameter1d, &
-            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
+            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=w_has_micro)
         else
           call tempo_main_column( &
             w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
@@ -885,7 +887,7 @@ module module_mp_tempo_driver
             rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
             refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
             max_hail_diameter1d=max_hail_diameter1d, &
-            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d)
+            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=w_has_micro)
         endif
 
         ! precipitation
