@@ -35,6 +35,32 @@ module module_mp_tempo_driver
     real(wp), dimension(:,:,:), allocatable :: cloud_number_mixing_ratio
   end type
 
+
+#ifdef _OPENACC
+  ! tempo_run_device's per-column arrays, (levels, column) / (levels, n_tend, column):
+  ! allocated and created on the device on first use (tempo_ws_ensure), reused by every
+  ! later call, reallocated only for different levels or more columns; never freed
+  ! (like the lookup tables)
+  real(wp), dimension(:,:), allocatable :: ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, &
+    ws_qs1d, ws_qg1d, ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, &
+    ws_qb1d, ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
+    ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, ws_tten, &
+    ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, ws_niten, ws_nrten, &
+    ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, ws_qv, ws_rho, ws_rhof, ws_rhof2, &
+    ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, ws_ssatw, ws_ssati, ws_diffu, ws_visco, ws_vsc2, &
+    ws_tcond, ws_lvap, ws_ocp, ws_lvt2, ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, ws_rb, ws_ni, ws_nr, &
+    ws_nc, ws_ng, ws_nwfa, ws_nifa, ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, ws_xnx, ws_xncx, ws_xngx, &
+    ws_xqbx, ws_ncsave, ws_xnwfax, ws_xnifax, ws_vtboost, ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, &
+    ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_sed_r, ws_t1_subl, ws_ze_rain, ws_ze_snow, &
+    ws_ze_graupel, ws_sl_net_flx, ws_sl_precip_flx, ws_sl_rr_save, ws_sl_zi, ws_sl_wi, ws_sl_dza, &
+    ws_sl_qa, ws_sl_qmi, ws_sl_qpi, ws_sl_za
+  logical, dimension(:,:), allocatable :: ws_l_qc, ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg
+  integer, dimension(:,:), allocatable :: ws_idx_bg
+  real(dp), dimension(:,:), allocatable :: ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, ws_smob, &
+    ws_smo2, ws_smo1, ws_smo0, ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz
+  real(dp), dimension(:,:,:), allocatable :: ws_tend
+#endif
+
   contains
 
 !> initialize tempo microphysics
@@ -644,6 +670,108 @@ module module_mp_tempo_driver
 
 
 #ifdef _OPENACC
+  subroutine tempo_ws_ensure(kts, kte, ncol)
+    !! Makes sure the device workspace of tempo_run_device covers levels kts:kte and ncol
+    !! columns; reallocates (and recreates the device copies) only when it does not.
+    integer, intent(in) :: kts, kte, ncol
+
+    if (allocated(ws_t1d)) then
+      if (lbound(ws_t1d, 1) == kts .and. ubound(ws_t1d, 1) == kte .and. &
+        size(ws_t1d, 2) >= ncol) return
+      !$acc exit data delete(ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, &
+    !$acc   ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, ws_qb1d, &
+    !$acc   ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
+    !$acc   ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, &
+    !$acc   ws_tten, ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, &
+    !$acc   ws_niten, ws_nrten, ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, &
+    !$acc   ws_qv, ws_rho, ws_rhof, ws_rhof2, ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, &
+    !$acc   ws_ssatw, ws_ssati, ws_diffu, ws_visco, ws_vsc2, ws_tcond, ws_lvap, ws_ocp, ws_lvt2, &
+    !$acc   ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, ws_rb, ws_ni, ws_nr, ws_nc, ws_ng, ws_nwfa, &
+    !$acc   ws_nifa, ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, ws_xnx, ws_xncx, ws_xngx, ws_xqbx, &
+    !$acc   ws_ncsave, ws_xnwfax, ws_xnifax, ws_vtboost, ws_l_qc, ws_l_qi, ws_l_qr, ws_l_qs, &
+    !$acc   ws_l_qg, ws_idx_bg, ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, ws_smob, ws_smo2, &
+    !$acc   ws_smo1, ws_smo0, ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz, ws_vtrr, &
+    !$acc   ws_vtnr, ws_vtrs, ws_vtri, ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_tend, &
+    !$acc   ws_sed_r, ws_t1_subl, ws_ze_rain, ws_ze_snow, ws_ze_graupel, ws_sl_net_flx, &
+    !$acc   ws_sl_precip_flx, ws_sl_rr_save, ws_sl_zi, ws_sl_wi, ws_sl_dza, ws_sl_qa, ws_sl_qmi, &
+    !$acc   ws_sl_qpi, ws_sl_za)
+      deallocate(ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, ws_ni1d, &
+        ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, ws_qb1d, &
+        ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
+        ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, ws_tten, &
+        ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, ws_niten, ws_nrten, &
+        ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, ws_qv, ws_rho, ws_rhof, &
+        ws_rhof2, ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, ws_ssatw, ws_ssati, ws_diffu, &
+        ws_visco, ws_vsc2, ws_tcond, ws_lvap, ws_ocp, ws_lvt2, ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, &
+        ws_rb, ws_ni, ws_nr, ws_nc, ws_ng, ws_nwfa, ws_nifa, ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, &
+        ws_xnx, ws_xncx, ws_xngx, ws_xqbx, ws_ncsave, ws_xnwfax, ws_xnifax, ws_vtboost, ws_l_qc, &
+        ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg, ws_idx_bg, ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, &
+        ws_smob, ws_smo2, ws_smo1, ws_smo0, ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz, &
+        ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_tend, &
+        ws_sed_r, ws_t1_subl, ws_ze_rain, ws_ze_snow, ws_ze_graupel, ws_sl_net_flx, &
+        ws_sl_precip_flx, ws_sl_rr_save, ws_sl_zi, ws_sl_wi, ws_sl_dza, ws_sl_qa, ws_sl_qmi, &
+        ws_sl_qpi, ws_sl_za)
+    endif
+    allocate(ws_t1d(kts:kte, ncol), ws_p1d(kts:kte, ncol), ws_qv1d(kts:kte, ncol), &
+      ws_qc1d(kts:kte, ncol), ws_qr1d(kts:kte, ncol), ws_qi1d(kts:kte, ncol), &
+      ws_qs1d(kts:kte, ncol), ws_qg1d(kts:kte, ncol), ws_ni1d(kts:kte, ncol), &
+      ws_nr1d(kts:kte, ncol), ws_w1d(kts:kte, ncol), ws_dz1d(kts:kte, ncol), &
+      ws_nc1d(kts:kte, ncol), ws_nwfa1d(kts:kte, ncol), ws_nifa1d(kts:kte, ncol), &
+      ws_ng1d(kts:kte, ncol), ws_qb1d(kts:kte, ncol), ws_rain_med_vol_diam1d(kts:kte, ncol), &
+      ws_graupel_med_vol_diam1d(kts:kte, ncol), ws_refl10cm1d(kts:kte, ncol), &
+      ws_re_cloud1d(kts:kte, ncol), ws_re_ice1d(kts:kte, ncol), ws_re_snow1d(kts:kte, ncol), &
+      ws_max_hail_diameter1d(kts:kte, ncol), ws_cloud_number_mixing_ratio1d(kts:kte, ncol), &
+      ws_tten(kts:kte, ncol), ws_qvten(kts:kte, ncol), ws_qcten(kts:kte, ncol), &
+      ws_qiten(kts:kte, ncol), ws_qrten(kts:kte, ncol), ws_qsten(kts:kte, ncol), &
+      ws_qgten(kts:kte, ncol), ws_qbten(kts:kte, ncol), ws_niten(kts:kte, ncol), &
+      ws_nrten(kts:kte, ncol), ws_ncten(kts:kte, ncol), ws_ngten(kts:kte, ncol), &
+      ws_nwfaten(kts:kte, ncol), ws_nifaten(kts:kte, ncol), ws_temp(kts:kte, ncol), &
+      ws_pres(kts:kte, ncol), ws_qv(kts:kte, ncol), ws_rho(kts:kte, ncol), ws_rhof(kts:kte, ncol), &
+      ws_rhof2(kts:kte, ncol), ws_qvs(kts:kte, ncol), ws_qvsi(kts:kte, ncol), &
+      ws_delqvs(kts:kte, ncol), ws_satw(kts:kte, ncol), ws_sati(kts:kte, ncol), &
+      ws_ssatw(kts:kte, ncol), ws_ssati(kts:kte, ncol), ws_diffu(kts:kte, ncol), &
+      ws_visco(kts:kte, ncol), ws_vsc2(kts:kte, ncol), ws_tcond(kts:kte, ncol), &
+      ws_lvap(kts:kte, ncol), ws_ocp(kts:kte, ncol), ws_lvt2(kts:kte, ncol), ws_rc(kts:kte, ncol), &
+      ws_ri(kts:kte, ncol), ws_rr(kts:kte, ncol), ws_rs(kts:kte, ncol), ws_rg(kts:kte, ncol), &
+      ws_rb(kts:kte, ncol), ws_ni(kts:kte, ncol), ws_nr(kts:kte, ncol), ws_nc(kts:kte, ncol), &
+      ws_ng(kts:kte, ncol), ws_nwfa(kts:kte, ncol), ws_nifa(kts:kte, ncol), &
+      ws_mvd_r(kts:kte, ncol), ws_mvd_c(kts:kte, ncol), ws_mvd_g(kts:kte, ncol), &
+      ws_xrx(kts:kte, ncol), ws_xnx(kts:kte, ncol), ws_xncx(kts:kte, ncol), ws_xngx(kts:kte, ncol), &
+      ws_xqbx(kts:kte, ncol), ws_ncsave(kts:kte, ncol), ws_xnwfax(kts:kte, ncol), &
+      ws_xnifax(kts:kte, ncol), ws_vtboost(kts:kte, ncol), ws_l_qc(kts:kte, ncol), &
+      ws_l_qi(kts:kte, ncol), ws_l_qr(kts:kte, ncol), ws_l_qs(kts:kte, ncol), &
+      ws_l_qg(kts:kte, ncol), ws_idx_bg(kts:kte, ncol), ws_ilamc(kts:kte, ncol), &
+      ws_ilami(kts:kte, ncol), ws_ilamr(kts:kte, ncol), ws_ilamg(kts:kte, ncol), &
+      ws_smob(kts:kte, ncol), ws_smo2(kts:kte, ncol), ws_smo1(kts:kte, ncol), &
+      ws_smo0(kts:kte, ncol), ws_smoc(kts:kte, ncol), ws_smoe(kts:kte, ncol), &
+      ws_smof(kts:kte, ncol), ws_smog(kts:kte, ncol), ws_ns(kts:kte, ncol), ws_smoz(kts:kte, ncol), &
+      ws_vtrr(kts:kte+1, ncol), ws_vtnr(kts:kte+1, ncol), ws_vtrs(kts:kte+1, ncol), &
+      ws_vtri(kts:kte+1, ncol), ws_vtni(kts:kte+1, ncol), ws_vtrg(kts:kte+1, ncol), &
+      ws_vtng(kts:kte+1, ncol), ws_vtrc(kts:kte+1, ncol), ws_vtnc(kts:kte+1, ncol), &
+      ws_tend(1:kte-kts+1, n_tend, ncol), ws_sed_r(kts:kte, ncol), ws_t1_subl(kts:kte, ncol), &
+      ws_ze_rain(kts:kte, ncol), ws_ze_snow(kts:kte, ncol), ws_ze_graupel(kts:kte, ncol), &
+      ws_sl_net_flx(kts:kte, ncol), ws_sl_precip_flx(kts:kte, ncol), ws_sl_rr_save(kts:kte, ncol), &
+      ws_sl_zi(kts:kte+1, ncol), ws_sl_wi(kts:kte+1, ncol), ws_sl_dza(kts:kte+1, ncol), &
+      ws_sl_qa(kts:kte+1, ncol), ws_sl_qmi(kts:kte+1, ncol), ws_sl_qpi(kts:kte+1, ncol), &
+      ws_sl_za(kts:kte+2, ncol))
+    !$acc enter data create(ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, &
+    !$acc   ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, ws_qb1d, &
+    !$acc   ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
+    !$acc   ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, &
+    !$acc   ws_tten, ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, &
+    !$acc   ws_niten, ws_nrten, ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, &
+    !$acc   ws_qv, ws_rho, ws_rhof, ws_rhof2, ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, &
+    !$acc   ws_ssatw, ws_ssati, ws_diffu, ws_visco, ws_vsc2, ws_tcond, ws_lvap, ws_ocp, ws_lvt2, &
+    !$acc   ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, ws_rb, ws_ni, ws_nr, ws_nc, ws_ng, ws_nwfa, ws_nifa, &
+    !$acc   ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, ws_xnx, ws_xncx, ws_xngx, ws_xqbx, ws_ncsave, &
+    !$acc   ws_xnwfax, ws_xnifax, ws_vtboost, ws_l_qc, ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg, &
+    !$acc   ws_idx_bg, ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, ws_smob, ws_smo2, ws_smo1, ws_smo0, &
+    !$acc   ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz, ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, &
+    !$acc   ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_tend, ws_sed_r, ws_t1_subl, ws_ze_rain, &
+    !$acc   ws_ze_snow, ws_ze_graupel, ws_sl_net_flx, ws_sl_precip_flx, ws_sl_rr_save, ws_sl_zi, &
+    !$acc   ws_sl_wi, ws_sl_dza, ws_sl_qa, ws_sl_qmi, ws_sl_qpi, ws_sl_za)
+  end subroutine tempo_ws_ensure
+
   subroutine tempo_run_device(tempo_cfgs, dt, is_first_step, use_temperature, nc_single_moment, &
     t, th, pii, p, w, dz, qv, qc, qr, qi, qs, qg, ni, nr, nc, nwfa, nifa, ng, qb, &
     ims, ime, jms, jme, kms, kme, its, ite, jts, jte, kts, kte, &
@@ -674,34 +802,16 @@ module module_mp_tempo_driver
     real(wp), dimension(its:ite, kts:kte, jts:jte), intent(inout), optional :: refl10cm, re_cloud, &
       re_ice, re_snow, rain_med_vol_diam, graupel_med_vol_diam, cloud_number_mixing_ratio
 
-    real(wp), dimension(kts:kte) :: t1d, p1d, qv1d, qc1d, qr1d, qi1d, qs1d, qg1d, ni1d, nr1d, w1d, dz1d
-    real(wp), dimension(kts:kte) :: nc1d, nwfa1d, nifa1d, ng1d, qb1d
-    real(wp), dimension(kts:kte) :: rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, &
-      re_cloud1d, re_ice1d, re_snow1d, max_hail_diameter1d, cloud_number_mixing_ratio1d
+    ! tempo_main_column's work arrays and the pack/unpack columns live in the module's
+    ! device workspace (ws_*, column c = one slice); gang-private arrays were allocated and
+    ! freed by the OpenACC runtime at every launch (~64k allocations/day per rank with
+    ! NVCOMPILER_ACC_CUDA_MEMALLOCASYNC=1, perf39)
     type(ty_tempo_column_diags) :: tempo_main_diags
     logical :: aero, hail, do_cnmr, do_rmvd, do_gmvd, do_re, do_refl, do_hail
     logical :: do_rec, do_rei, do_res
     integer :: i, j, k
-    ! tempo_main_column's work arrays, gang-private: allocated once per launch by the OpenACC
-    ! runtime instead of from the device heap per column (as tempo_main's automatic arrays were)
-    real(wp), dimension(kts:kte) :: w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, &
-      w_qgten, w_qbten, w_niten, w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, &
-      w_pres, w_qv, w_rho, w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, &
-      w_ssati, w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
-      w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, w_xrx, &
-      w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost
-    logical, dimension(kts:kte) :: w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg
-    integer, dimension(kts:kte) :: w_idx_bg
-    real(dp), dimension(kts:kte) :: w_ilamc, w_ilami, w_ilamr, w_ilamg, w_smob, w_smo2, w_smo1, &
-      w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, w_smoz
-    real(wp), dimension(kts:kte+1) :: w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, &
-      w_vtrc, w_vtnc
-    real(dp), dimension(1:kte-kts+1, n_tend) :: w_tend
-    real(wp), dimension(kts:kte) :: w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, &
-      w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save
-    real(wp), dimension(kts:kte+1) :: w_sl_zi, w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi
-    real(wp), dimension(kts:kte+2) :: w_sl_za
     logical :: w_has_micro
+    integer :: c, nci
 
     aero = present(nc)
     hail = present(ng)
@@ -721,6 +831,9 @@ module module_mp_tempo_driver
     do_hail = present(max_hail_diameter_sfc) .and. present(max_hail_diameter_column) .and. &
       tempo_cfgs%max_hail_diameter_flag
 
+    nci = ite - its + 1
+    call tempo_ws_ensure(kts, kte, nci*(jte - jts + 1))
+
     ! data: present data is only reference-counted
     !$acc enter data copyin(tempo_cfgs, p, w, dz, qv, qc, qr, qi, qs, qg, ni, nr)
     if (use_temperature) then
@@ -738,156 +851,179 @@ module module_mp_tempo_driver
     ! cloud number) are tempo_diags arrays, created on the device by tempo_run when allocated:
     ! present, written in full by the kernel, not copied
 
-    !$acc parallel loop gang collapse(2) default(present) &
-    !$acc   private(t1d, p1d, qv1d, qc1d, qr1d, qi1d, qs1d, qg1d, ni1d, nr1d, w1d, dz1d, &
-    !$acc     nc1d, nwfa1d, nifa1d, ng1d, qb1d, rain_med_vol_diam1d, graupel_med_vol_diam1d, &
-    !$acc     refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, max_hail_diameter1d, &
-    !$acc     cloud_number_mixing_ratio1d, tempo_main_diags, &
-    !$acc     w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
-    !$acc       w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
-    !$acc       w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
-    !$acc       w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, &
-    !$acc       w_rs, w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, &
-    !$acc       w_mvd_g, w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, &
-    !$acc       w_vtboost, w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, &
-    !$acc       w_ilamr, w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, &
-    !$acc       w_smog, w_ns, w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, &
-    !$acc       w_vtrc, w_vtnc, w_tend, &
-    !$acc       w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, w_sl_wi, w_sl_dza, &
-    !$acc       w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
-    !$acc       w_has_micro)
+    !$acc parallel loop gang collapse(2) default(present) private(tempo_main_diags, w_has_micro, c)
     do j = jts, jte
       do i = its, ite
+        c = (j - jts)*nci + (i - its) + 1  ! this column's workspace slice
         !$acc loop vector
         do k = kts, kte
           if (use_temperature) then
-            t1d(k) = t(i,k,j)
+            ws_t1d(k, c) = t(i,k,j)
           else
-            t1d(k) = th(i,k,j) * pii(i,k,j)
+            ws_t1d(k, c) = th(i,k,j) * pii(i,k,j)
           endif
-          p1d(k) = p(i,k,j)
-          w1d(k) = w(i,k,j)
-          dz1d(k) = dz(i,k,j)
-          qv1d(k) = qv(i,k,j)
-          qc1d(k) = qc(i,k,j)
-          qi1d(k) = qi(i,k,j)
-          qr1d(k) = qr(i,k,j)
-          qs1d(k) = qs(i,k,j)
-          qg1d(k) = qg(i,k,j)
-          ni1d(k) = ni(i,k,j)
-          nr1d(k) = nr(i,k,j)
+          ws_p1d(k, c) = p(i,k,j)
+          ws_w1d(k, c) = w(i,k,j)
+          ws_dz1d(k, c) = dz(i,k,j)
+          ws_qv1d(k, c) = qv(i,k,j)
+          ws_qc1d(k, c) = qc(i,k,j)
+          ws_qi1d(k, c) = qi(i,k,j)
+          ws_qr1d(k, c) = qr(i,k,j)
+          ws_qs1d(k, c) = qs(i,k,j)
+          ws_qg1d(k, c) = qg(i,k,j)
+          ws_ni1d(k, c) = ni(i,k,j)
+          ws_nr1d(k, c) = nr(i,k,j)
           if (aero) then
-            nwfa1d(k) = nwfa(i,k,j)
-            nifa1d(k) = nifa(i,k,j)
-            nc1d(k) = nc(i,k,j)
+            ws_nwfa1d(k, c) = nwfa(i,k,j)
+            ws_nifa1d(k, c) = nifa(i,k,j)
+            ws_nc1d(k, c) = nc(i,k,j)
           endif
           if (hail) then
-            ng1d(k) = ng(i,k,j)
-            qb1d(k) = qb(i,k,j)
+            ws_ng1d(k, c) = ng(i,k,j)
+            ws_qb1d(k, c) = qb(i,k,j)
           endif
-          rain_med_vol_diam1d(k) = 0._wp
-          graupel_med_vol_diam1d(k) = 0._wp
-          refl10cm1d(k) = -35._wp
-          re_cloud1d(k) = 0._wp
-          re_ice1d(k) = 0._wp
-          re_snow1d(k) = 0._wp
-          max_hail_diameter1d(k) = 0._wp
-          cloud_number_mixing_ratio1d(k) = 0._wp
+          ws_rain_med_vol_diam1d(k, c) = 0._wp
+          ws_graupel_med_vol_diam1d(k, c) = 0._wp
+          ws_refl10cm1d(k, c) = -35._wp
+          ws_re_cloud1d(k, c) = 0._wp
+          ws_re_ice1d(k, c) = 0._wp
+          ws_re_snow1d(k, c) = 0._wp
+          ws_max_hail_diameter1d(k, c) = 0._wp
+          ws_cloud_number_mixing_ratio1d(k, c) = 0._wp
         enddo
 
         ! main call to the 1d tempo microphysics, with the optional arrays the host loop passes
         if (aero .and. hail) then
           call tempo_main_column( &
-            w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
-              w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
-              w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
-              w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
-              w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, &
-              w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost, &
-              w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, w_ilamr, &
-              w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, &
-              w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, w_vtrc, w_vtnc, &
-              w_tend, w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, &
-              w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
-            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
-            qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, &
-            ni1d=ni1d, nr1d=nr1d, nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, &
-            t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
-            kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-            nc_single_moment=nc_single_moment, &
-            rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
-            refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
-            max_hail_diameter1d=max_hail_diameter1d, &
-            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=w_has_micro)
+            ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), ws_qiten(:,c), ws_qrten(:,c), &
+            ws_qsten(:,c), ws_qgten(:,c), ws_qbten(:,c), ws_niten(:,c), ws_nrten(:,c), &
+            ws_ncten(:,c), ws_ngten(:,c), ws_nwfaten(:,c), ws_nifaten(:,c), ws_temp(:,c), &
+            ws_pres(:,c), ws_qv(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
+            ws_qvsi(:,c), ws_delqvs(:,c), ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), &
+            ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), ws_tcond(:,c), &
+            ws_lvap(:,c), ws_ocp(:,c), ws_lvt2(:,c), ws_rc(:,c), ws_ri(:,c), ws_rr(:,c), &
+            ws_rs(:,c), ws_rg(:,c), ws_rb(:,c), ws_ni(:,c), ws_nr(:,c), ws_nc(:,c), ws_ng(:,c), &
+            ws_nwfa(:,c), ws_nifa(:,c), ws_mvd_r(:,c), ws_mvd_c(:,c), ws_mvd_g(:,c), ws_xrx(:,c), &
+            ws_xnx(:,c), ws_xncx(:,c), ws_xngx(:,c), ws_xqbx(:,c), ws_ncsave(:,c), ws_xnwfax(:,c), &
+            ws_xnifax(:,c), ws_vtboost(:,c), ws_l_qc(:,c), ws_l_qi(:,c), ws_l_qr(:,c), &
+            ws_l_qs(:,c), ws_l_qg(:,c), ws_idx_bg(:,c), ws_ilamc(:,c), ws_ilami(:,c), &
+            ws_ilamr(:,c), ws_ilamg(:,c), ws_smob(:,c), ws_smo2(:,c), ws_smo1(:,c), ws_smo0(:,c), &
+            ws_smoc(:,c), ws_smoe(:,c), ws_smof(:,c), ws_smog(:,c), ws_ns(:,c), ws_smoz(:,c), &
+            ws_vtrr(:,c), ws_vtnr(:,c), ws_vtrs(:,c), ws_vtri(:,c), ws_vtni(:,c), ws_vtrg(:,c), &
+            ws_vtng(:,c), ws_vtrc(:,c), ws_vtnc(:,c), ws_tend(:,:,c), ws_sed_r(:,c), &
+            ws_t1_subl(:,c), ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c), ws_sl_zi(:,c), &
+            ws_sl_wi(:,c), ws_sl_dza(:,c), ws_sl_qa(:,c), ws_sl_qmi(:,c), ws_sl_qpi(:,c), &
+            ws_sl_za(:,c), ws_sl_net_flx(:,c), ws_sl_precip_flx(:,c), ws_sl_rr_save(:,c), &
+            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
+            qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
+            qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
+            nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
+            t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
+            kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
+            nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
+            graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
+            re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
+            max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
+            cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
+            has_micro=w_has_micro)
         elseif (aero) then
           call tempo_main_column( &
-            w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
-              w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
-              w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
-              w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
-              w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, &
-              w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost, &
-              w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, w_ilamr, &
-              w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, &
-              w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, w_vtrc, w_vtnc, &
-              w_tend, w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, &
-              w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
-            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
-            qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, &
-            ni1d=ni1d, nr1d=nr1d, nc1d=nc1d, nwfa1d=nwfa1d, nifa1d=nifa1d, &
-            t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
-            kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-            nc_single_moment=nc_single_moment, &
-            rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
-            refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
-            max_hail_diameter1d=max_hail_diameter1d, &
-            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=w_has_micro)
+            ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), ws_qiten(:,c), ws_qrten(:,c), &
+            ws_qsten(:,c), ws_qgten(:,c), ws_qbten(:,c), ws_niten(:,c), ws_nrten(:,c), &
+            ws_ncten(:,c), ws_ngten(:,c), ws_nwfaten(:,c), ws_nifaten(:,c), ws_temp(:,c), &
+            ws_pres(:,c), ws_qv(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
+            ws_qvsi(:,c), ws_delqvs(:,c), ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), &
+            ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), ws_tcond(:,c), &
+            ws_lvap(:,c), ws_ocp(:,c), ws_lvt2(:,c), ws_rc(:,c), ws_ri(:,c), ws_rr(:,c), &
+            ws_rs(:,c), ws_rg(:,c), ws_rb(:,c), ws_ni(:,c), ws_nr(:,c), ws_nc(:,c), ws_ng(:,c), &
+            ws_nwfa(:,c), ws_nifa(:,c), ws_mvd_r(:,c), ws_mvd_c(:,c), ws_mvd_g(:,c), ws_xrx(:,c), &
+            ws_xnx(:,c), ws_xncx(:,c), ws_xngx(:,c), ws_xqbx(:,c), ws_ncsave(:,c), ws_xnwfax(:,c), &
+            ws_xnifax(:,c), ws_vtboost(:,c), ws_l_qc(:,c), ws_l_qi(:,c), ws_l_qr(:,c), &
+            ws_l_qs(:,c), ws_l_qg(:,c), ws_idx_bg(:,c), ws_ilamc(:,c), ws_ilami(:,c), &
+            ws_ilamr(:,c), ws_ilamg(:,c), ws_smob(:,c), ws_smo2(:,c), ws_smo1(:,c), ws_smo0(:,c), &
+            ws_smoc(:,c), ws_smoe(:,c), ws_smof(:,c), ws_smog(:,c), ws_ns(:,c), ws_smoz(:,c), &
+            ws_vtrr(:,c), ws_vtnr(:,c), ws_vtrs(:,c), ws_vtri(:,c), ws_vtni(:,c), ws_vtrg(:,c), &
+            ws_vtng(:,c), ws_vtrc(:,c), ws_vtnc(:,c), ws_tend(:,:,c), ws_sed_r(:,c), &
+            ws_t1_subl(:,c), ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c), ws_sl_zi(:,c), &
+            ws_sl_wi(:,c), ws_sl_dza(:,c), ws_sl_qa(:,c), ws_sl_qmi(:,c), ws_sl_qpi(:,c), &
+            ws_sl_za(:,c), ws_sl_net_flx(:,c), ws_sl_precip_flx(:,c), ws_sl_rr_save(:,c), &
+            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
+            qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
+            qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
+            nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
+            w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
+            tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+            rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
+            graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
+            re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
+            max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
+            cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
+            has_micro=w_has_micro)
         elseif (hail) then
           call tempo_main_column( &
-            w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
-              w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
-              w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
-              w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
-              w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, &
-              w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost, &
-              w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, w_ilamr, &
-              w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, &
-              w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, w_vtrc, w_vtnc, &
-              w_tend, w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, &
-              w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
-            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
-            qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, &
-            ni1d=ni1d, nr1d=nr1d, ng1d=ng1d, &
-            t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
-            kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-            nc_single_moment=nc_single_moment, &
-            rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
-            refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
-            max_hail_diameter1d=max_hail_diameter1d, &
-            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=w_has_micro)
+            ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), ws_qiten(:,c), ws_qrten(:,c), &
+            ws_qsten(:,c), ws_qgten(:,c), ws_qbten(:,c), ws_niten(:,c), ws_nrten(:,c), &
+            ws_ncten(:,c), ws_ngten(:,c), ws_nwfaten(:,c), ws_nifaten(:,c), ws_temp(:,c), &
+            ws_pres(:,c), ws_qv(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
+            ws_qvsi(:,c), ws_delqvs(:,c), ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), &
+            ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), ws_tcond(:,c), &
+            ws_lvap(:,c), ws_ocp(:,c), ws_lvt2(:,c), ws_rc(:,c), ws_ri(:,c), ws_rr(:,c), &
+            ws_rs(:,c), ws_rg(:,c), ws_rb(:,c), ws_ni(:,c), ws_nr(:,c), ws_nc(:,c), ws_ng(:,c), &
+            ws_nwfa(:,c), ws_nifa(:,c), ws_mvd_r(:,c), ws_mvd_c(:,c), ws_mvd_g(:,c), ws_xrx(:,c), &
+            ws_xnx(:,c), ws_xncx(:,c), ws_xngx(:,c), ws_xqbx(:,c), ws_ncsave(:,c), ws_xnwfax(:,c), &
+            ws_xnifax(:,c), ws_vtboost(:,c), ws_l_qc(:,c), ws_l_qi(:,c), ws_l_qr(:,c), &
+            ws_l_qs(:,c), ws_l_qg(:,c), ws_idx_bg(:,c), ws_ilamc(:,c), ws_ilami(:,c), &
+            ws_ilamr(:,c), ws_ilamg(:,c), ws_smob(:,c), ws_smo2(:,c), ws_smo1(:,c), ws_smo0(:,c), &
+            ws_smoc(:,c), ws_smoe(:,c), ws_smof(:,c), ws_smog(:,c), ws_ns(:,c), ws_smoz(:,c), &
+            ws_vtrr(:,c), ws_vtnr(:,c), ws_vtrs(:,c), ws_vtri(:,c), ws_vtni(:,c), ws_vtrg(:,c), &
+            ws_vtng(:,c), ws_vtrc(:,c), ws_vtnc(:,c), ws_tend(:,:,c), ws_sed_r(:,c), &
+            ws_t1_subl(:,c), ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c), ws_sl_zi(:,c), &
+            ws_sl_wi(:,c), ws_sl_dza(:,c), ws_sl_qa(:,c), ws_sl_qmi(:,c), ws_sl_qpi(:,c), &
+            ws_sl_za(:,c), ws_sl_net_flx(:,c), ws_sl_precip_flx(:,c), ws_sl_rr_save(:,c), &
+            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
+            qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
+            qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
+            ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
+            dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
+            tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+            rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
+            graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
+            re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
+            max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
+            cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
+            has_micro=w_has_micro)
         else
           call tempo_main_column( &
-            w_tten, w_qvten, w_qcten, w_qiten, w_qrten, w_qsten, w_qgten, w_qbten, w_niten, &
-              w_nrten, w_ncten, w_ngten, w_nwfaten, w_nifaten, w_temp, w_pres, w_qv, w_rho, &
-              w_rhof, w_rhof2, w_qvs, w_qvsi, w_delqvs, w_satw, w_sati, w_ssatw, w_ssati, &
-              w_diffu, w_visco, w_vsc2, w_tcond, w_lvap, w_ocp, w_lvt2, w_rc, w_ri, w_rr, w_rs, &
-              w_rg, w_rb, w_ni, w_nr, w_nc, w_ng, w_nwfa, w_nifa, w_mvd_r, w_mvd_c, w_mvd_g, &
-              w_xrx, w_xnx, w_xncx, w_xngx, w_xqbx, w_ncsave, w_xnwfax, w_xnifax, w_vtboost, &
-              w_l_qc, w_l_qi, w_l_qr, w_l_qs, w_l_qg, w_idx_bg, w_ilamc, w_ilami, w_ilamr, &
-              w_ilamg, w_smob, w_smo2, w_smo1, w_smo0, w_smoc, w_smoe, w_smof, w_smog, w_ns, &
-              w_smoz, w_vtrr, w_vtnr, w_vtrs, w_vtri, w_vtni, w_vtrg, w_vtng, w_vtrc, w_vtnc, &
-              w_tend, w_sed_r, w_t1_subl, w_ze_rain, w_ze_snow, w_ze_graupel, w_sl_zi, &
-              w_sl_wi, w_sl_dza, w_sl_qa, w_sl_qmi, w_sl_qpi, w_sl_za, w_sl_net_flx, w_sl_precip_flx, w_sl_rr_save, &
-            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, &
-            qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, &
-            ni1d=ni1d, nr1d=nr1d, &
-            t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
-            kts=kts, kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-            nc_single_moment=nc_single_moment, &
-            rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
-            refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
-            max_hail_diameter1d=max_hail_diameter1d, &
-            cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=w_has_micro)
+            ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), ws_qiten(:,c), ws_qrten(:,c), &
+            ws_qsten(:,c), ws_qgten(:,c), ws_qbten(:,c), ws_niten(:,c), ws_nrten(:,c), &
+            ws_ncten(:,c), ws_ngten(:,c), ws_nwfaten(:,c), ws_nifaten(:,c), ws_temp(:,c), &
+            ws_pres(:,c), ws_qv(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
+            ws_qvsi(:,c), ws_delqvs(:,c), ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), &
+            ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), ws_tcond(:,c), &
+            ws_lvap(:,c), ws_ocp(:,c), ws_lvt2(:,c), ws_rc(:,c), ws_ri(:,c), ws_rr(:,c), &
+            ws_rs(:,c), ws_rg(:,c), ws_rb(:,c), ws_ni(:,c), ws_nr(:,c), ws_nc(:,c), ws_ng(:,c), &
+            ws_nwfa(:,c), ws_nifa(:,c), ws_mvd_r(:,c), ws_mvd_c(:,c), ws_mvd_g(:,c), ws_xrx(:,c), &
+            ws_xnx(:,c), ws_xncx(:,c), ws_xngx(:,c), ws_xqbx(:,c), ws_ncsave(:,c), ws_xnwfax(:,c), &
+            ws_xnifax(:,c), ws_vtboost(:,c), ws_l_qc(:,c), ws_l_qi(:,c), ws_l_qr(:,c), &
+            ws_l_qs(:,c), ws_l_qg(:,c), ws_idx_bg(:,c), ws_ilamc(:,c), ws_ilami(:,c), &
+            ws_ilamr(:,c), ws_ilamg(:,c), ws_smob(:,c), ws_smo2(:,c), ws_smo1(:,c), ws_smo0(:,c), &
+            ws_smoc(:,c), ws_smoe(:,c), ws_smof(:,c), ws_smog(:,c), ws_ns(:,c), ws_smoz(:,c), &
+            ws_vtrr(:,c), ws_vtnr(:,c), ws_vtrs(:,c), ws_vtri(:,c), ws_vtni(:,c), ws_vtrg(:,c), &
+            ws_vtng(:,c), ws_vtrc(:,c), ws_vtnc(:,c), ws_tend(:,:,c), ws_sed_r(:,c), &
+            ws_t1_subl(:,c), ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c), ws_sl_zi(:,c), &
+            ws_sl_wi(:,c), ws_sl_dza(:,c), ws_sl_qa(:,c), ws_sl_qmi(:,c), ws_sl_qpi(:,c), &
+            ws_sl_za(:,c), ws_sl_net_flx(:,c), ws_sl_precip_flx(:,c), ws_sl_rr_save(:,c), &
+            tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
+            qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
+            qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
+            p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
+            jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+            rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
+            graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
+            re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
+            max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
+            cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
+            has_micro=w_has_micro)
         endif
 
         ! precipitation
@@ -898,42 +1034,42 @@ module module_mp_tempo_driver
         frozen_fraction(i,j) = tempo_main_diags%frozen_fraction
         frz_rain_precip(i,j) = tempo_main_diags%frz_rain_precip
         if (do_hail) then
-          max_hail_diameter_sfc(i,j) = max_hail_diameter1d(kts)
-          max_hail_diameter_column(i,j) = maxval(max_hail_diameter1d)
+          max_hail_diameter_sfc(i,j) = ws_max_hail_diameter1d(kts, c)
+          max_hail_diameter_column(i,j) = maxval(ws_max_hail_diameter1d(:,c))
         endif
 
         ! 3d diagnostics and return variables to model
         !$acc loop vector
         do k = kts, kte
-          if (do_cnmr) cloud_number_mixing_ratio(i,k,j) = cloud_number_mixing_ratio1d(k)
-          if (do_rmvd) rain_med_vol_diam(i,k,j) = rain_med_vol_diam1d(k)
-          if (do_gmvd) graupel_med_vol_diam(i,k,j) = graupel_med_vol_diam1d(k)
-          if (do_rec) re_cloud(i,k,j) = re_cloud1d(k)
-          if (do_rei) re_ice(i,k,j) = re_ice1d(k)
-          if (do_res) re_snow(i,k,j) = re_snow1d(k)
-          if (do_refl) refl10cm(i,k,j) = refl10cm1d(k)
+          if (do_cnmr) cloud_number_mixing_ratio(i,k,j) = ws_cloud_number_mixing_ratio1d(k, c)
+          if (do_rmvd) rain_med_vol_diam(i,k,j) = ws_rain_med_vol_diam1d(k, c)
+          if (do_gmvd) graupel_med_vol_diam(i,k,j) = ws_graupel_med_vol_diam1d(k, c)
+          if (do_rec) re_cloud(i,k,j) = ws_re_cloud1d(k, c)
+          if (do_rei) re_ice(i,k,j) = ws_re_ice1d(k, c)
+          if (do_res) re_snow(i,k,j) = ws_re_snow1d(k, c)
+          if (do_refl) refl10cm(i,k,j) = ws_refl10cm1d(k, c)
           if (aero) then
-            nc(i,k,j) = nc1d(k)
-            nwfa(i,k,j) = nwfa1d(k)
-            nifa(i,k,j) = nifa1d(k)
+            nc(i,k,j) = ws_nc1d(k, c)
+            nwfa(i,k,j) = ws_nwfa1d(k, c)
+            nifa(i,k,j) = ws_nifa1d(k, c)
           endif
           if (hail) then
-            ng(i,k,j) = ng1d(k)
-            qb(i,k,j) = qb1d(k)
+            ng(i,k,j) = ws_ng1d(k, c)
+            qb(i,k,j) = ws_qb1d(k, c)
           endif
-          qv(i,k,j) = qv1d(k)
-          qc(i,k,j) = qc1d(k)
-          qi(i,k,j) = qi1d(k)
-          qr(i,k,j) = qr1d(k)
-          qs(i,k,j) = qs1d(k)
-          qg(i,k,j) = qg1d(k)
-          ni(i,k,j) = ni1d(k)
-          nr(i,k,j) = nr1d(k)
+          qv(i,k,j) = ws_qv1d(k, c)
+          qc(i,k,j) = ws_qc1d(k, c)
+          qi(i,k,j) = ws_qi1d(k, c)
+          qr(i,k,j) = ws_qr1d(k, c)
+          qs(i,k,j) = ws_qs1d(k, c)
+          qg(i,k,j) = ws_qg1d(k, c)
+          ni(i,k,j) = ws_ni1d(k, c)
+          nr(i,k,j) = ws_nr1d(k, c)
           ! tempo main returns temperature (t1d), so convert to theta if needed
           if (use_temperature) then
-            t(i,k,j) = t1d(k)
+            t(i,k,j) = ws_t1d(k, c)
           else
-            th(i,k,j) = t1d(k) / pii(i,k,j)
+            th(i,k,j) = ws_t1d(k, c) / pii(i,k,j)
           endif
         enddo
       enddo
