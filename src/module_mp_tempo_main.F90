@@ -1,5 +1,131 @@
+module module_mp_tempo_workspace
+  !! Column work arrays of tempo_main_column, (levels, column) / (levels, n_tend, column):
+  !! allocated (and created on the device) by tempo_ws_ensure on first use, reused by every
+  !! later call, reallocated only for other levels or more columns; never freed (like the
+  !! lookup tables). The device driver's column c uses slice c. The host column loop
+  !! (tempo_main_host) uses column 1, so it is not thread safe: a threaded host would pass
+  !! its thread number instead (CAM-SIMA physics is not threaded).
+  !! Formerly tempo_main's automatic arrays; a module workspace instead of arguments keeps
+  !! ~103 addresses out of the device call frames (GPU stack reservation per rank).
+  use module_mp_tempo_params, only : wp, dp
+  implicit none
+  public
+
+  integer, parameter :: n_tend = 74 !! number of process tendencies (tend's second dimension)
+
+  real(wp), dimension(:,:), allocatable :: ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, &
+    ws_qs1d, ws_qg1d, ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, &
+    ws_qb1d, ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
+    ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, ws_tten, &
+    ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, ws_niten, ws_nrten, &
+    ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, ws_qv, ws_rho, ws_rhof, ws_rhof2, &
+    ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, ws_ssatw, ws_ssati, ws_diffu, ws_visco, ws_vsc2, &
+    ws_tcond, ws_lvap, ws_ocp, ws_lvt2, ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, ws_rb, ws_ni, ws_nr, &
+    ws_nc, ws_ng, ws_nwfa, ws_nifa, ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, ws_xnx, ws_xncx, ws_xngx, &
+    ws_xqbx, ws_ncsave, ws_xnwfax, ws_xnifax, ws_vtboost, ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, &
+    ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_sed_r, ws_t1_subl, ws_ze_rain, ws_ze_snow, &
+    ws_ze_graupel, ws_sl_rr_save, ws_sl_zi, ws_sl_wi, ws_sl_dza, &
+    ws_sl_qa, ws_sl_qmi, ws_sl_qpi, ws_sl_za
+  logical, dimension(:,:), allocatable :: ws_l_qc, ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg
+  integer, dimension(:,:), allocatable :: ws_idx_bg
+  real(dp), dimension(:,:), allocatable :: ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, ws_smob, &
+    ws_smo2, ws_smo1, ws_smo0, ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz
+  real(dp), dimension(:,:,:), allocatable :: ws_tend
+  ! device copies follow allocate/deallocate (declare create): device routines
+  ! reach the workspace without arguments
+  !$acc declare create(ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, &
+  !$acc   ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, ws_qb1d, &
+  !$acc   ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
+  !$acc   ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, &
+  !$acc   ws_tten, ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, &
+  !$acc   ws_niten, ws_nrten, ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, &
+  !$acc   ws_qv, ws_rho, ws_rhof, ws_rhof2, ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, &
+  !$acc   ws_ssatw, ws_ssati, ws_diffu, ws_visco, ws_vsc2, ws_tcond, ws_lvap, ws_ocp, ws_lvt2, &
+  !$acc   ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, ws_rb, ws_ni, ws_nr, ws_nc, ws_ng, ws_nwfa, ws_nifa, &
+  !$acc   ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, ws_xnx, ws_xncx, ws_xngx, ws_xqbx, ws_ncsave, &
+  !$acc   ws_xnwfax, ws_xnifax, ws_vtboost, ws_l_qc, ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg, &
+  !$acc   ws_idx_bg, ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, ws_smob, ws_smo2, ws_smo1, ws_smo0, &
+  !$acc   ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz, ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, &
+  !$acc   ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_tend, ws_sed_r, ws_t1_subl, ws_ze_rain, &
+  !$acc   ws_ze_snow, ws_ze_graupel, ws_sl_rr_save, ws_sl_zi, &
+  !$acc   ws_sl_wi, ws_sl_dza, ws_sl_qa, ws_sl_qmi, ws_sl_qpi, ws_sl_za)
+
+  contains
+
+  subroutine tempo_ws_ensure(kts, kte, ncol)
+    !! Makes sure the workspace covers levels kts:kte and ncol columns; reallocates (and
+    !! recreates the device copies) only when it does not.
+    integer, intent(in) :: kts, kte, ncol
+
+    if (allocated(ws_t1d)) then
+      if (lbound(ws_t1d, 1) == kts .and. ubound(ws_t1d, 1) == kte .and. &
+        size(ws_t1d, 2) >= ncol) return
+      deallocate(ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, ws_ni1d, &
+        ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, ws_qb1d, &
+        ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
+        ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, ws_tten, &
+        ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, ws_niten, ws_nrten, &
+        ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, ws_qv, ws_rho, ws_rhof, &
+        ws_rhof2, ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, ws_ssatw, ws_ssati, ws_diffu, &
+        ws_visco, ws_vsc2, ws_tcond, ws_lvap, ws_ocp, ws_lvt2, ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, &
+        ws_rb, ws_ni, ws_nr, ws_nc, ws_ng, ws_nwfa, ws_nifa, ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, &
+        ws_xnx, ws_xncx, ws_xngx, ws_xqbx, ws_ncsave, ws_xnwfax, ws_xnifax, ws_vtboost, ws_l_qc, &
+        ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg, ws_idx_bg, ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, &
+        ws_smob, ws_smo2, ws_smo1, ws_smo0, ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz, &
+        ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_tend, &
+        ws_sed_r, ws_t1_subl, ws_ze_rain, ws_ze_snow, ws_ze_graupel, &
+        ws_sl_rr_save, ws_sl_zi, ws_sl_wi, ws_sl_dza, ws_sl_qa, ws_sl_qmi, &
+        ws_sl_qpi, ws_sl_za)
+    endif
+    allocate(ws_t1d(kts:kte, ncol), ws_p1d(kts:kte, ncol), ws_qv1d(kts:kte, ncol), &
+      ws_qc1d(kts:kte, ncol), ws_qr1d(kts:kte, ncol), ws_qi1d(kts:kte, ncol), &
+      ws_qs1d(kts:kte, ncol), ws_qg1d(kts:kte, ncol), ws_ni1d(kts:kte, ncol), &
+      ws_nr1d(kts:kte, ncol), ws_w1d(kts:kte, ncol), ws_dz1d(kts:kte, ncol), &
+      ws_nc1d(kts:kte, ncol), ws_nwfa1d(kts:kte, ncol), ws_nifa1d(kts:kte, ncol), &
+      ws_ng1d(kts:kte, ncol), ws_qb1d(kts:kte, ncol), ws_rain_med_vol_diam1d(kts:kte, ncol), &
+      ws_graupel_med_vol_diam1d(kts:kte, ncol), ws_refl10cm1d(kts:kte, ncol), &
+      ws_re_cloud1d(kts:kte, ncol), ws_re_ice1d(kts:kte, ncol), ws_re_snow1d(kts:kte, ncol), &
+      ws_max_hail_diameter1d(kts:kte, ncol), ws_cloud_number_mixing_ratio1d(kts:kte, ncol), &
+      ws_tten(kts:kte, ncol), ws_qvten(kts:kte, ncol), ws_qcten(kts:kte, ncol), &
+      ws_qiten(kts:kte, ncol), ws_qrten(kts:kte, ncol), ws_qsten(kts:kte, ncol), &
+      ws_qgten(kts:kte, ncol), ws_qbten(kts:kte, ncol), ws_niten(kts:kte, ncol), &
+      ws_nrten(kts:kte, ncol), ws_ncten(kts:kte, ncol), ws_ngten(kts:kte, ncol), &
+      ws_nwfaten(kts:kte, ncol), ws_nifaten(kts:kte, ncol), ws_temp(kts:kte, ncol), &
+      ws_pres(kts:kte, ncol), ws_qv(kts:kte, ncol), ws_rho(kts:kte, ncol), ws_rhof(kts:kte, ncol), &
+      ws_rhof2(kts:kte, ncol), ws_qvs(kts:kte, ncol), ws_qvsi(kts:kte, ncol), &
+      ws_delqvs(kts:kte, ncol), ws_satw(kts:kte, ncol), ws_sati(kts:kte, ncol), &
+      ws_ssatw(kts:kte, ncol), ws_ssati(kts:kte, ncol), ws_diffu(kts:kte, ncol), &
+      ws_visco(kts:kte, ncol), ws_vsc2(kts:kte, ncol), ws_tcond(kts:kte, ncol), &
+      ws_lvap(kts:kte, ncol), ws_ocp(kts:kte, ncol), ws_lvt2(kts:kte, ncol), ws_rc(kts:kte, ncol), &
+      ws_ri(kts:kte, ncol), ws_rr(kts:kte, ncol), ws_rs(kts:kte, ncol), ws_rg(kts:kte, ncol), &
+      ws_rb(kts:kte, ncol), ws_ni(kts:kte, ncol), ws_nr(kts:kte, ncol), ws_nc(kts:kte, ncol), &
+      ws_ng(kts:kte, ncol), ws_nwfa(kts:kte, ncol), ws_nifa(kts:kte, ncol), &
+      ws_mvd_r(kts:kte, ncol), ws_mvd_c(kts:kte, ncol), ws_mvd_g(kts:kte, ncol), &
+      ws_xrx(kts:kte, ncol), ws_xnx(kts:kte, ncol), ws_xncx(kts:kte, ncol), ws_xngx(kts:kte, ncol), &
+      ws_xqbx(kts:kte, ncol), ws_ncsave(kts:kte, ncol), ws_xnwfax(kts:kte, ncol), &
+      ws_xnifax(kts:kte, ncol), ws_vtboost(kts:kte, ncol), ws_l_qc(kts:kte, ncol), &
+      ws_l_qi(kts:kte, ncol), ws_l_qr(kts:kte, ncol), ws_l_qs(kts:kte, ncol), &
+      ws_l_qg(kts:kte, ncol), ws_idx_bg(kts:kte, ncol), ws_ilamc(kts:kte, ncol), &
+      ws_ilami(kts:kte, ncol), ws_ilamr(kts:kte, ncol), ws_ilamg(kts:kte, ncol), &
+      ws_smob(kts:kte, ncol), ws_smo2(kts:kte, ncol), ws_smo1(kts:kte, ncol), &
+      ws_smo0(kts:kte, ncol), ws_smoc(kts:kte, ncol), ws_smoe(kts:kte, ncol), &
+      ws_smof(kts:kte, ncol), ws_smog(kts:kte, ncol), ws_ns(kts:kte, ncol), ws_smoz(kts:kte, ncol), &
+      ws_vtrr(kts:kte+1, ncol), ws_vtnr(kts:kte+1, ncol), ws_vtrs(kts:kte+1, ncol), &
+      ws_vtri(kts:kte+1, ncol), ws_vtni(kts:kte+1, ncol), ws_vtrg(kts:kte+1, ncol), &
+      ws_vtng(kts:kte+1, ncol), ws_vtrc(kts:kte+1, ncol), ws_vtnc(kts:kte+1, ncol), &
+      ws_tend(1:kte-kts+1, n_tend, ncol), ws_sed_r(kts:kte, ncol), ws_t1_subl(kts:kte, ncol), &
+      ws_ze_rain(kts:kte, ncol), ws_ze_snow(kts:kte, ncol), ws_ze_graupel(kts:kte, ncol), &
+      ws_sl_rr_save(kts:kte, ncol), &
+      ws_sl_zi(kts:kte+1, ncol), ws_sl_wi(kts:kte+1, ncol), ws_sl_dza(kts:kte+1, ncol), &
+      ws_sl_qa(kts:kte+1, ncol), ws_sl_qmi(kts:kte+1, ncol), ws_sl_qpi(kts:kte+1, ncol), &
+      ws_sl_za(kts:kte+2, ncol))
+  end subroutine tempo_ws_ensure
+
+end module module_mp_tempo_workspace
+
 module module_mp_tempo_main
   !! main tempo microphysics code
+  use module_mp_tempo_workspace ! n_tend; ws_* and tempo_ws_ensure (tempo_main_column)
   use module_mp_tempo_cfgs, only : ty_tempo_cfgs
   use module_mp_tempo_params, only : wp, sp, dp, &
     min_qv, roverrv, rdry, r1, r2, nt_c_max, t0, nrhg, rho_g, &
@@ -63,7 +189,6 @@ module module_mp_tempo_main
 
   ! tendency workspace: tend(k, i_<process>) replaces the ty_tend pointer components into
   ! tend_work(:, n) (same column numbers), so device code sees a plain array
-  integer, parameter :: n_tend = 74
   integer, parameter :: i_prr_wau = 1
   integer, parameter :: i_pnr_wau = 2
   integer, parameter :: i_pnc_wau = 3
@@ -261,8 +386,8 @@ module module_mp_tempo_main
     kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
     rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
     max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
-    !! tempo microphysics for one column: host entry point (tempo_run's host loop); the work arrays are automatic
-    !! here (the device driver calls tempo_main_column with gang-private arrays instead)
+    !! tempo microphysics for one column: host entry point (tempo_run's host loop); the work
+    !! arrays are column 1 of the module workspace (the device driver uses column c)
 
     type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
     logical, intent(out), optional :: has_micro !! whether the column did microphysics
@@ -309,33 +434,9 @@ module module_mp_tempo_main
     real(wp), dimension(:), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
     real(wp), dimension(:), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
 
-    ! column work arrays
-    real(wp), dimension(kts:kte) :: tten, qvten, qcten, qiten, qrten, qsten, qgten, qbten, &
-      niten, nrten, ncten, ngten, nwfaten, nifaten, temp, pres, qv, rho, rhof, rhof2, qvs, qvsi, &
-      delqvs, satw, sati, ssatw, ssati, diffu, visco, vsc2, tcond, lvap, ocp, lvt2, rc, ri, rr, &
-      rs, rg, rb, ni, nr, nc, ng, nwfa, nifa, mvd_r, mvd_c, mvd_g, xrx, xnx, xncx, xngx, xqbx, &
-      ncsave, xnwfax, xnifax, vtboost
-    logical, dimension(kts:kte) :: l_qc, l_qi, l_qr, l_qs, l_qg
-    integer, dimension(kts:kte) :: idx_bg
-    real(dp), dimension(kts:kte) :: ilamc, ilami, ilamr, ilamg, smob, smo2, smo1, smo0, smoc, &
-      smoe, smof, smog, ns, smoz
-    real(wp), dimension(kts:kte+1) :: vtrr, vtnr, vtrs, vtri, vtni, vtrg, vtng, vtrc, vtnc
-    real(dp), dimension(1:kte-kts+1, n_tend) :: tend
-    ! callees' work arrays: sedimentation (sed_r), ice_processes/melting (t1_subl),
-    ! reflectivity_10cm (ze_*), semilagrangian_sedimentation (sl_*)
-    real(wp), dimension(kts:kte) :: sed_r, t1_subl, ze_rain, ze_snow, ze_graupel, &
-      sl_net_flx, sl_precip_flx, sl_rr_save
-    real(wp), dimension(kts:kte+1) :: sl_zi, sl_wi, sl_dza, sl_qa, sl_qmi, sl_qpi
-    real(wp), dimension(kts:kte+2) :: sl_za
 
-    call tempo_main_column(tten, qvten, qcten, qiten, qrten, qsten, qgten, qbten, niten, nrten, &
-      ncten, ngten, nwfaten, nifaten, temp, pres, qv, rho, rhof, rhof2, qvs, qvsi, delqvs, satw, &
-      sati, ssatw, ssati, diffu, visco, vsc2, tcond, lvap, ocp, lvt2, rc, ri, rr, rs, rg, rb, &
-      ni, nr, nc, ng, nwfa, nifa, mvd_r, mvd_c, mvd_g, xrx, xnx, xncx, xngx, xqbx, ncsave, &
-      xnwfax, xnifax, vtboost, l_qc, l_qi, l_qr, l_qs, l_qg, idx_bg, ilamc, ilami, ilamr, ilamg, &
-      smob, smo2, smo1, smo0, smoc, smoe, smof, smog, ns, smoz, vtrr, vtnr, vtrs, vtri, vtni, &
-      vtrg, vtng, vtrc, vtnc, tend, sed_r, t1_subl, ze_rain, ze_snow, ze_graupel, sl_zi, sl_wi, sl_dza, &
-      sl_qa, sl_qmi, sl_qpi, sl_za, sl_net_flx, sl_precip_flx, sl_rr_save, &
+    call tempo_ws_ensure(kts, kte, 1)
+    call tempo_main_column(1, &
       tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, qc1d=qc1d, qi1d=qi1d, &
         qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, nc1d=nc1d, ng1d=ng1d, &
         nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, land1d=land1d, &
@@ -352,14 +453,7 @@ module module_mp_tempo_main
   end subroutine tempo_main_host
 
 
-  subroutine tempo_main_column(tten, qvten, qcten, qiten, qrten, qsten, qgten, qbten, &
-      niten, nrten, ncten, ngten, nwfaten, nifaten, temp, pres, qv, rho, rhof, rhof2, qvs, qvsi, delqvs, satw, sati, ssatw, ssati, &
-      diffu, visco, vsc2, tcond, lvap, ocp, lvt2, rc, ri, rr, rs, rg, rb, ni, nr, nc, ng, nwfa, &
-      nifa, mvd_r, mvd_c, mvd_g, xrx, xnx, xncx, xngx, xqbx, ncsave, xnwfax, xnifax, vtboost, &
-      l_qc, l_qi, l_qr, l_qs, l_qg, idx_bg, ilamc, ilami, ilamr, ilamg, smob, smo2, smo1, smo0, &
-      smoc, smoe, smof, smog, ns, smoz, vtrr, vtnr, vtrs, vtri, vtni, vtrg, vtng, vtrc, vtnc, &
-      tend, sed_r, t1_subl, ze_rain, ze_snow, ze_graupel, sl_zi, sl_wi, sl_dza, &
-      sl_qa, sl_qmi, sl_qpi, sl_za, sl_net_flx, sl_precip_flx, sl_rr_save, &
+  subroutine tempo_main_column(c, &
     tempo_cfgs, is_first_step, &
     qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
     nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
@@ -370,11 +464,13 @@ module module_mp_tempo_main
     rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
     max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
     !$acc routine vector
-    !! tempo_main's body, with its column work arrays passed in (explicit shape; their values
-    !! on entry are not used, like the automatic arrays they replace). On the device
-    !! the driver passes gang-private arrays: nvfortran allocates an automatic array of
-    !! a device routine from the device heap on every call, which cost ~98% of the GPU
-    !! kernel's instructions when tempo_main had 88 of them.
+    !! tempo_main's body for one column; its work arrays are column c of the module workspace
+    !! (module_mp_tempo_workspace; values on entry not used, like the automatic arrays they
+    !! replace). Not automatic arrays: nvfortran allocates those of a device routine from
+    !! the device heap on every call (~98% of the GPU kernel's instructions when tempo_main
+    !! had 88 of them). Not arguments: ~103 addresses cost ~2.8 KB of per-thread stack
+    !! (the caller's argument block plus their copies here), which sets each rank's GPU
+    !! stack reservation.
 
     type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
     logical, intent(out) :: has_micro !! whether the column did microphysics (no early return)
@@ -421,25 +517,7 @@ module module_mp_tempo_main
     real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
     real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
 
-    ! column work arrays (were tempo_main locals)
-    real(wp), dimension(kts:kte), intent(inout) :: tten, qvten, qcten, qiten, qrten, qsten, &
-      qgten, qbten, niten, nrten, ncten, ngten, nwfaten, nifaten, temp, pres, qv, rho, rhof, &
-      rhof2, qvs, qvsi, delqvs, satw, sati, ssatw, ssati, diffu, visco, vsc2, tcond, lvap, ocp, &
-      lvt2, rc, ri, rr, rs, rg, rb, ni, nr, nc, ng, nwfa, nifa, mvd_r, mvd_c, mvd_g, xrx, xnx, &
-      xncx, xngx, xqbx, ncsave, xnwfax, xnifax, vtboost
-    logical, dimension(kts:kte), intent(inout) :: l_qc, l_qi, l_qr, l_qs, l_qg
-    integer, dimension(kts:kte), intent(inout) :: idx_bg
-    real(dp), dimension(kts:kte), intent(inout) :: ilamc, ilami, ilamr, ilamg, smob, smo2, smo1, &
-      smo0, smoc, smoe, smof, smog, ns, smoz
-    real(wp), dimension(kts:kte+1), intent(inout) :: vtrr, vtnr, vtrs, vtri, vtni, vtrg, vtng, &
-      vtrc, vtnc
-    real(dp), dimension(1:kte-kts+1, n_tend), intent(inout) :: tend
-    ! callees' work arrays: sedimentation (sed_r), ice_processes/melting (t1_subl),
-    ! reflectivity_10cm (ze_*), semilagrangian_sedimentation (sl_*)
-    real(wp), dimension(kts:kte), intent(inout) :: sed_r, t1_subl, ze_rain, ze_snow, ze_graupel, &
-      sl_net_flx, sl_precip_flx, sl_rr_save
-    real(wp), dimension(kts:kte+1), intent(inout) :: sl_zi, sl_wi, sl_dza, sl_qa, sl_qmi, sl_qpi
-    real(wp), dimension(kts:kte+2), intent(inout) :: sl_za
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
     ! xncx, xngx, xqbx: copies of nc1d, ng1d, qb1d, passed only when those are present.
     ! ncsave: single-moment cloud number, read by callees only when nc1d (or nwfa1d) is
     ! absent; it holds nt_c_l when nc1d is present (what callees use when it is absent).
@@ -452,6 +530,8 @@ module module_mp_tempo_main
     ! receives sedimentation's surface flux for species whose precipitation is not
     ! kept: an absent optional argument to a routine vector traps on the device (nvfortran)
     real(wp) :: precip_discard
+    ! receive rain_fallspeed's substeps and top level where they are not used (same reason)
+    integer :: substeps_discard, ktop_discard
   
     
     ! local variables
@@ -472,57 +552,49 @@ module module_mp_tempo_main
     has_hail = present(ng1d) .and. present(qb1d)
 
 
-    ! zero out all mp tendencies (vector over k only: collapse(2) costs an index division
-    ! per element)
-    do m = 1, n_tend
-      !$acc loop vector
-      do k = 1, nz
-        tend(k, m) = 0._dp
-      enddo
-    enddo
     
     ! zero tendencies
     !$acc loop vector
     do k = 1, nz
-      tten(k) = 0._wp
-      qvten(k) = 0._wp
-      qcten(k) = 0._wp
-      qiten(k) = 0._wp
-      qrten(k) = 0._wp
-      qsten(k) = 0._wp
-      qgten(k) = 0._wp
-      ngten(k) = 0._wp
-      qbten(k) = 0._wp
-      niten(k) = 0._wp
-      nrten(k) = 0._wp
-      ncten(k) = 0._wp
-      nwfaten(k) = 0._wp
-      nifaten(k) = 0._wp
-      smo0(k) = 0._dp
-      smo1(k) = 0._dp
-      smo2(k) = 0._dp
-      smob(k) = 0._dp
-      smoc(k) = 0._dp
-      smoe(k) = 0._dp
-      smof(k) = 0._dp
-      smog(k) = 0._dp
-      smoz(k) = 0._dp
-      ns(k) = 0._dp
-      vtboost(k) = 1._wp
+      ws_tten(k,c) = 0._wp
+      ws_qvten(k,c) = 0._wp
+      ws_qcten(k,c) = 0._wp
+      ws_qiten(k,c) = 0._wp
+      ws_qrten(k,c) = 0._wp
+      ws_qsten(k,c) = 0._wp
+      ws_qgten(k,c) = 0._wp
+      ws_ngten(k,c) = 0._wp
+      ws_qbten(k,c) = 0._wp
+      ws_niten(k,c) = 0._wp
+      ws_nrten(k,c) = 0._wp
+      ws_ncten(k,c) = 0._wp
+      ws_nwfaten(k,c) = 0._wp
+      ws_nifaten(k,c) = 0._wp
+      ws_smo0(k,c) = 0._dp
+      ws_smo1(k,c) = 0._dp
+      ws_smo2(k,c) = 0._dp
+      ws_smob(k,c) = 0._dp
+      ws_smoc(k,c) = 0._dp
+      ws_smoe(k,c) = 0._dp
+      ws_smof(k,c) = 0._dp
+      ws_smog(k,c) = 0._dp
+      ws_smoz(k,c) = 0._dp
+      ws_ns(k,c) = 0._dp
+      ws_vtboost(k,c) = 1._wp
     enddo
 
     ! fallspeeds and sedimentation
     !$acc loop vector
     do k = 1, nz+1
-      vtrr(k) = 0._wp
-      vtnr(k) = 0._wp
-      vtrs(k) = 0._wp
-      vtri(k) = 0._wp
-      vtni(k) = 0._wp
-      vtrc(k) = 0._wp
-      vtnc(k) = 0._wp
-      vtrg(k) = 0._wp
-      vtng(k) = 0._wp
+      ws_vtrr(k,c) = 0._wp
+      ws_vtnr(k,c) = 0._wp
+      ws_vtrs(k,c) = 0._wp
+      ws_vtri(k,c) = 0._wp
+      ws_vtni(k,c) = 0._wp
+      ws_vtrc(k,c) = 0._wp
+      ws_vtnc(k,c) = 0._wp
+      ws_vtrg(k,c) = 0._wp
+      ws_vtng(k,c) = 0._wp
     enddo
 
     tempo_main_diags%rain_precip = 0._wp
@@ -539,117 +611,123 @@ module module_mp_tempo_main
     ! initialization -----------------------------------------------------------------------------
     !$acc loop vector
     do k = 1, nz
-      temp(k) = t1d(k)
-      qv(k) = max(min_qv, qv1d(k))
-      pres(k) = p1d(k)
-      rho(k) = roverrv*pres(k)/(rdry*temp(k)*(qv(k)+roverrv))
+      ws_temp(k,c) = t1d(k)
+      ws_qv(k,c) = max(min_qv, qv1d(k))
+      ws_pres(k,c) = p1d(k)
+      ws_rho(k,c) = roverrv*ws_pres(k,c)/(rdry*ws_temp(k,c)*(ws_qv(k,c)+roverrv))
     enddo
 
     if (present(nwfa1d)) then
       if (local_first_step) then
-        if (sum(nwfa1d) < eps) call init_water_friendly_aerosols(dz1d, nwfa)
+        if (sum(nwfa1d) < eps) call init_water_friendly_aerosols(dz1d, ws_nwfa(:,c))
       endif
     else
-      call init_water_friendly_aerosols(dz1d, nwfa)
+      call init_water_friendly_aerosols(dz1d, ws_nwfa(:,c))
     endif
     
     if (present(nifa1d)) then
       if (local_first_step) then
-        if (sum(nifa1d) < eps) call init_ice_friendly_aerosols(dz1d, nifa)
+        if (sum(nifa1d) < eps) call init_ice_friendly_aerosols(dz1d, ws_nifa(:,c))
       endif
     else
-      call init_ice_friendly_aerosols(dz1d, nifa)    
+      call init_ice_friendly_aerosols(dz1d, ws_nifa(:,c))    
     endif
 
-    if (present(nwfa1d)) xnwfax = nwfa1d
-    if (present(nifa1d)) xnifax = nifa1d
-    call aerosol_check_and_update(nz, rho=rho, has_nwfa1d=present(nwfa1d), nwfa1d=xnwfax, &
-      has_nifa1d=present(nifa1d), nifa1d=xnifax, &
-      nwfa=nwfa, nifa=nifa, nwfaten=nwfaten, nifaten=nifaten, dt=dt)
+    if (present(nwfa1d)) ws_xnwfax(:,c) = nwfa1d
+    if (present(nifa1d)) ws_xnifax(:,c) = nifa1d
+    call aerosol_check_and_update(nz, rho=ws_rho(:,c), has_nwfa1d=present(nwfa1d), nwfa1d=ws_xnwfax(:,c), &
+      has_nifa1d=present(nifa1d), nifa1d=ws_xnifax(:,c), &
+      nwfa=ws_nwfa(:,c), nifa=ws_nifa(:,c), nwfaten=ws_nwfaten(:,c), nifaten=ws_nifaten(:,c), dt=dt)
 
-    call rain_check_and_update(nz, rho, l_qr, qr1d, nr1d, rr, nr, qrten, nrten, ilamr, mvd_r, dt, odt)
+    call rain_check_and_update(nz, ws_rho(:,c), ws_l_qr(:,c), qr1d, nr1d, ws_rr(:,c), ws_nr(:,c), ws_qrten(:,c), &
+        ws_nrten(:,c), ws_ilamr(:,c), ws_mvd_r(:,c), dt, odt)
   
-    call ice_check_and_update_col(nz, rho, l_qi, qi1d, ni1d, ri, ni, qiten, niten, ilami, dt, odt)
+    call ice_check_and_update_col(nz, ws_rho(:,c), ws_l_qi(:,c), qi1d, ni1d, ws_ri(:,c), ws_ni(:,c), ws_qiten(:,c), &
+        ws_niten(:,c), ws_ilami(:,c), dt, odt)
   
-    call snow_check_and_update_col(nz, rho, l_qs, qs1d, rs, qsten, dt, odt)
+    call snow_check_and_update_col(nz, ws_rho(:,c), ws_l_qs(:,c), qs1d, ws_rs(:,c), ws_qsten(:,c), dt, odt)
     ! snow moments
     !$acc loop vector private(tc0)
     do k = 1, nz
-      if (l_qs(k)) then
-        tc0 = min(-0.1_wp, temp(k)-t0)
-        call snow_moments(rs=rs(k), tc=tc0, &
-          smob=smob(k), smoc=smoc(k), ns=ns(k), &
-          smo0=smo0(k), smo1=smo1(k), smo2=smo2(k), &
-          smoe=smoe(k), smof=smof(k), smog=smog(k))
+      if (ws_l_qs(k,c)) then
+        tc0 = min(-0.1_wp, ws_temp(k,c)-t0)
+        call snow_moments(rs=ws_rs(k,c), tc=tc0, &
+          smob=ws_smob(k,c), smoc=ws_smoc(k,c), ns=ws_ns(k,c), &
+          smo0=ws_smo0(k,c), smo1=ws_smo1(k,c), smo2=ws_smo2(k,c), &
+          smoe=ws_smoe(k,c), smof=ws_smof(k,c), smog=ws_smog(k,c))
       endif 
     enddo
 
     ! set one-moment cloud number concentration
     if (.not. present(nc1d)) then
       if (tempo_cfgs%ml_for_nc_flag) then
-        xrx = qc1d
-        where(xrx <= 1.e-12_wp) xrx = 0._wp
+        ws_xrx(:,c) = qc1d
+        where(ws_xrx(:,c) <= 1.e-12_wp) ws_xrx(:,c) = 0._wp
         ! ml prediction (not in OpenACC builds: tempo_init and tempo_run refuse the ML options there)
 #ifndef _OPENACC
-        call get_cloud_number(xrx, qr1d, qi1d, qs1d, pres, temp, w1d, xnx)
+        call get_cloud_number(ws_xrx(:,c), qr1d, qi1d, qs1d, ws_pres(:,c), ws_temp(:,c), w1d, ws_xnx(:,c))
 #endif
-        nc = xnx * rho
+        ws_nc(:,c) = ws_xnx(:,c) * ws_rho(:,c)
       else
         ! single moment constant value
         if (present(land1d)) then
-          call get_cloud_number(land=land1d, nc=nc)
+          call get_cloud_number(land=land1d, nc=ws_nc(:,c))
         else
-          nc = nc_single_moment
+          ws_nc(:,c) = nc_single_moment
         endif
       endif
-      ncsave = nc
+      ws_ncsave(:,c) = ws_nc(:,c)
     else
-      ncsave = nt_c_l
+      ws_ncsave(:,c) = nt_c_l
     endif
 
-    if (present(nc1d)) xncx = nc1d
-    call cloud_check_and_update_col(nz, rho=rho, l_qc=l_qc, qc1d=qc1d, has_nc1d=present(nc1d), &
-      nc1d=xncx, ncsave=ncsave, rc=rc, nc=nc, qcten=qcten, ncten=ncten, ilamc=ilamc, &
-      mvd_c=mvd_c, dt=dt, odt=odt)
-    if (present(nc1d)) nc1d = xncx
+    if (present(nc1d)) ws_xncx(:,c) = nc1d
+    call cloud_check_and_update_col(nz, rho=ws_rho(:,c), l_qc=ws_l_qc(:,c), qc1d=qc1d, has_nc1d=present(nc1d), &
+      nc1d=ws_xncx(:,c), ncsave=ws_ncsave(:,c), rc=ws_rc(:,c), nc=ws_nc(:,c), qcten=ws_qcten(:,c), ncten=ws_ncten(:,c), &
+          ilamc=ws_ilamc(:,c), &
+      mvd_c=ws_mvd_c(:,c), dt=dt, odt=odt)
+    if (present(nc1d)) nc1d = ws_xncx(:,c)
 
     ! init ng and qb
     if (local_first_step) then
       if (present(ng1d) .and. present(qb1d)) then
         if (sum(qg1d) > r1 .and. sum(ng1d) < eps .and. sum(qb1d) < eps) then
-          call graupel_init(nz, rho, qg1d, ng1d, qb1d)
+          call graupel_init(nz, ws_rho(:,c), qg1d, ng1d, qb1d)
         endif 
       endif
     endif 
     if (has_hail) then
-      xngx = ng1d
-      xqbx = qb1d
+      ws_xngx(:,c) = ng1d
+      ws_xqbx(:,c) = qb1d
     endif
-    call graupel_check_and_update(nz, rho=rho, l_qg=l_qg, qg1d=qg1d, has_hail=has_hail, &
-      ng1d=xngx, qb1d=xqbx, rg=rg, ng=ng, rb=rb, idx=idx_bg, qgten=qgten, ngten=ngten, &
-      qbten=qbten, ilamg=ilamg, mvd_g=mvd_g, dt=dt, odt=odt)
+    call graupel_check_and_update(nz, rho=ws_rho(:,c), l_qg=ws_l_qg(:,c), qg1d=qg1d, has_hail=has_hail, &
+      ng1d=ws_xngx(:,c), qb1d=ws_xqbx(:,c), rg=ws_rg(:,c), ng=ws_ng(:,c), rb=ws_rb(:,c), idx=ws_idx_bg(:,c), &
+          qgten=ws_qgten(:,c), ngten=ws_ngten(:,c), &
+      qbten=ws_qbten(:,c), ilamg=ws_ilamg(:,c), mvd_g=ws_mvd_g(:,c), dt=dt, odt=odt)
     if (has_hail) then
-      ng1d = xngx
-      qb1d = xqbx
+      ng1d = ws_xngx(:,c)
+      qb1d = ws_xqbx(:,c)
     endif
 
     ! re-zero tendencies after initial check zero tendencies
     !$acc loop vector
     do k = 1, nz
-      qcten(k) = 0._wp
-      qiten(k) = 0._wp
-      qrten(k) = 0._wp
-      qsten(k) = 0._wp
-      qgten(k) = 0._wp
-      ngten(k) = 0._wp
-      qbten(k) = 0._wp
-      niten(k) = 0._wp
-      nrten(k) = 0._wp
-      ncten(k) = 0._wp
+      ws_qcten(k,c) = 0._wp
+      ws_qiten(k,c) = 0._wp
+      ws_qrten(k,c) = 0._wp
+      ws_qsten(k,c) = 0._wp
+      ws_qgten(k,c) = 0._wp
+      ws_ngten(k,c) = 0._wp
+      ws_qbten(k,c) = 0._wp
+      ws_niten(k,c) = 0._wp
+      ws_nrten(k,c) = 0._wp
+      ws_ncten(k,c) = 0._wp
     enddo
 
-    call thermo_vars(nz, qv, temp, pres, rho, rhof, rhof2, qvs, delqvs, qvsi, &
-      satw, sati, ssatw, ssati, diffu, visco, vsc2, ocp, lvap, tcond, lvt2, &
+    call thermo_vars(nz, ws_qv(:,c), ws_temp(:,c), ws_pres(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
+        ws_delqvs(:,c), ws_qvsi(:,c), &
+      ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), &
+          ws_ocp(:,c), ws_lvap(:,c), ws_tcond(:,c), ws_lvt2(:,c), &
       supersaturated)
 
     ! check for hydrometeors or supersaturation --------------------------------------------------
@@ -658,221 +736,273 @@ module module_mp_tempo_main
     do_micro = .false.
     !$acc loop vector reduction(.or.:do_micro)
     do k = 1, nz
-      if (l_qc(k) .or. l_qr(k) .or. l_qi(k) .or. l_qs(k) .or. l_qg(k)) do_micro = .true.
+      if (ws_l_qc(k,c) .or. ws_l_qr(k,c) .or. ws_l_qi(k,c) .or. ws_l_qs(k,c) .or. ws_l_qg(k,c)) do_micro = .true.
     enddo
     if (.not. do_micro .and. .not. supersaturated) return
     has_micro = .true.
 
+    ! zero out all mp tendencies (vector over k only: collapse(2) costs an index division
+    ! per element); after the early return, which does not use them: a column without
+    ! condensate or supersaturation skips the n_tend x nz stores
+    do m = 1, n_tend
+      !$acc loop vector
+      do k = 1, nz
+        ws_tend(k, m,c) = 0._dp
+      enddo
+    enddo
+
     ! main microphysical processes ---------------------------------------------------------------
     if (.not. tempo_cfgs%turn_off_micro_flag) then
-      call warm_rain(nz, rhof, l_qc, rc, nc, ilamc, mvd_c, l_qr, rr, nr, mvd_r, tend, odt)
+      call warm_rain(nz, ws_rhof(:,c), ws_l_qc(:,c), ws_rc(:,c), ws_nc(:,c), ws_ilamc(:,c), ws_mvd_c(:,c), &
+          ws_l_qr(:,c), ws_rr(:,c), ws_nr(:,c), ws_mvd_r(:,c), ws_tend(:,:,c), odt)
     endif 
     if (.not. tempo_cfgs%turn_off_micro_flag) then
-      call rain_snow_rain_graupel(nz, temp, l_qr, rr, nr, ilamr, l_qs, rs, &
-        l_qg, rg, ng, ilamg, idx_bg, tend, odt)
+      call rain_snow_rain_graupel(nz, ws_temp(:,c), ws_l_qr(:,c), ws_rr(:,c), ws_nr(:,c), ws_ilamr(:,c), ws_l_qs(:,c), ws_rs(:,c), &
+        ws_l_qg(:,c), ws_rg(:,c), ws_ng(:,c), ws_ilamg(:,c), ws_idx_bg(:,c), ws_tend(:,:,c), odt)
     endif 
     if (.not. tempo_cfgs%turn_off_micro_flag) then
-      call ice_nucleation(nz, temp, rho, w1d, qv, qvsi, ssati, ssatw, &
-        present(nwfa1d), present(nifa1d), nwfa, nifa, ni, smo0, rc, nc, rr, nr, ilamr, &
-        tend, dt, odt)
+      call ice_nucleation(nz, ws_temp(:,c), ws_rho(:,c), w1d, ws_qv(:,c), ws_qvsi(:,c), ws_ssati(:,c), ws_ssatw(:,c), &
+        present(nwfa1d), present(nifa1d), ws_nwfa(:,c), ws_nifa(:,c), ws_ni(:,c), ws_smo0(:,c), ws_rc(:,c), ws_nc(:,c), &
+            ws_rr(:,c), ws_nr(:,c), ws_ilamr(:,c), &
+        ws_tend(:,:,c), dt, odt)
     endif 
     if (.not. tempo_cfgs%turn_off_micro_flag) then
-      call ice_processes(nz, rhof, rhof2, rho, w1d, temp, qv, qvsi, tcond, diffu, &
-        vsc2, ssati, l_qi, ri, ni, ilami, l_qs, rs, smoe, smof, smo1, rr, nr, &
-        ilamr, mvd_r, l_qg, rg, ng, ilamg, idx_bg, tend, odt, t1_subl)
+      call ice_processes(nz, ws_rhof(:,c), ws_rhof2(:,c), ws_rho(:,c), w1d, ws_temp(:,c), ws_qv(:,c), ws_qvsi(:,c), &
+          ws_tcond(:,c), ws_diffu(:,c), &
+        ws_vsc2(:,c), ws_ssati(:,c), ws_l_qi(:,c), ws_ri(:,c), ws_ni(:,c), ws_ilami(:,c), ws_l_qs(:,c), ws_rs(:,c), &
+            ws_smoe(:,c), ws_smof(:,c), ws_smo1(:,c), ws_rr(:,c), ws_nr(:,c), &
+        ws_ilamr(:,c), ws_mvd_r(:,c), ws_l_qg(:,c), ws_rg(:,c), ws_ng(:,c), ws_ilamg(:,c), ws_idx_bg(:,c), &
+            ws_tend(:,:,c), odt, ws_t1_subl(:,c))
     endif
     if (.not. tempo_cfgs%turn_off_micro_flag) then
-      call riming(nz, temp, rhof, visco, l_qc, rc, nc, ilamc, mvd_c, l_qs, rs, &
-        smo0, smob, smoc, smoe, vtboost, l_qg, rg, ng, ilamg, idx_bg, tend, odt)
+      call riming(nz, ws_temp(:,c), ws_rhof(:,c), ws_visco(:,c), ws_l_qc(:,c), ws_rc(:,c), ws_nc(:,c), ws_ilamc(:,c), &
+          ws_mvd_c(:,c), ws_l_qs(:,c), ws_rs(:,c), &
+        ws_smo0(:,c), ws_smob(:,c), ws_smoc(:,c), ws_smoe(:,c), ws_vtboost(:,c), ws_l_qg(:,c), ws_rg(:,c), ws_ng(:,c), &
+            ws_ilamg(:,c), ws_idx_bg(:,c), ws_tend(:,:,c), odt)
     endif 
     if (.not. tempo_cfgs%turn_off_micro_flag) then
-      call melting(nz, rhof2, rho, temp, qvsi, tcond, diffu, vsc2, ssati, delqvs, &
-        l_qs, rs, smof, smo0, smo1, l_qg, rg, ng, ilamg, idx_bg, tend, dt, odt, t1_subl)
+      call melting(nz, ws_rhof2(:,c), ws_rho(:,c), ws_temp(:,c), ws_qvsi(:,c), ws_tcond(:,c), ws_diffu(:,c), &
+          ws_vsc2(:,c), ws_ssati(:,c), ws_delqvs(:,c), &
+        ws_l_qs(:,c), ws_rs(:,c), ws_smof(:,c), ws_smo0(:,c), ws_smo1(:,c), ws_l_qg(:,c), ws_rg(:,c), ws_ng(:,c), &
+            ws_ilamg(:,c), ws_idx_bg(:,c), ws_tend(:,:,c), dt, odt, ws_t1_subl(:,c))
     endif
     if (.not. tempo_cfgs%turn_off_micro_flag) then
       if (present(nwfa1d) .or. present(nifa1d)) then
-        call aerosol_scavenging(nz, temp, rho, rhof, visco, nwfa, nifa, l_qr, nr, ilamr, &
-          mvd_r, l_qs, rs, smob, smoc, smoe, l_qg, rg, ng, ilamg, idx_bg, tend, odt)
+        call aerosol_scavenging(nz, ws_temp(:,c), ws_rho(:,c), ws_rhof(:,c), ws_visco(:,c), ws_nwfa(:,c), ws_nifa(:,c), &
+            ws_l_qr(:,c), ws_nr(:,c), ws_ilamr(:,c), &
+          ws_mvd_r(:,c), ws_l_qs(:,c), ws_rs(:,c), ws_smob(:,c), ws_smoc(:,c), ws_smoe(:,c), ws_l_qg(:,c), ws_rg(:,c), &
+              ws_ng(:,c), ws_ilamg(:,c), ws_idx_bg(:,c), ws_tend(:,:,c), odt)
       endif
     endif 
 
     ! check and sum tendencies -------------------------------------------------------------------
-    call check_over_depletion(nz, rho, temp, qvsi, qv, l_qc, rc, l_qi, ri, &
-      l_qr, rr, l_qs, rs, l_qg, rg, tend, odt)
+    call check_over_depletion(nz, ws_rho(:,c), ws_temp(:,c), ws_qvsi(:,c), ws_qv(:,c), ws_l_qc(:,c), ws_rc(:,c), &
+        ws_l_qi(:,c), ws_ri(:,c), &
+      ws_l_qr(:,c), ws_rr(:,c), ws_l_qs(:,c), ws_rs(:,c), ws_l_qg(:,c), ws_rg(:,c), ws_tend(:,:,c), odt)
 
-    call sum_tendencies(nz, rho, temp, idx_bg, lvap, ocp, tend, tten, qvten, qcten, &
-      ncten, qiten, niten, qsten, qrten, nrten, qgten, ngten, qbten)
+    call sum_tendencies(nz, ws_rho(:,c), ws_temp(:,c), ws_idx_bg(:,c), ws_lvap(:,c), ws_ocp(:,c), ws_tend(:,:,c), &
+        ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), &
+      ws_ncten(:,c), ws_qiten(:,c), ws_niten(:,c), ws_qsten(:,c), ws_qrten(:,c), ws_nrten(:,c), ws_qgten(:,c), &
+          ws_ngten(:,c), ws_qbten(:,c))
 
     ! update after tendencies applied ------------------------------------------------------------
     !$acc loop vector private(tempc)
     do k = 1, nz
-      temp(k) = t1d(k) + tten(k)*dt
-      tempc = temp(k) - t0
-      qv(k) = max(min_qv, qv1d(k) + qvten(k)*dt)
-      rho(k) = roverrv*pres(k)/(rdry*temp(k)*(qv(k)+roverrv))
-      nwfaten(k) = nwfaten(k) - (tend(k, i_pna_rca) + tend(k, i_pna_sca) + tend(k, i_pna_gca) + &
-        tend(k, i_pni_iha)) / rho(k)
-      nifaten(k) = nifaten(k) - (tend(k, i_pnd_rcd) + tend(k, i_pnd_scd) + tend(k, i_pnd_gcd)) / rho(k)
+      ws_temp(k,c) = t1d(k) + ws_tten(k,c)*dt
+      tempc = ws_temp(k,c) - t0
+      ws_qv(k,c) = max(min_qv, qv1d(k) + ws_qvten(k,c)*dt)
+      ws_rho(k,c) = roverrv*ws_pres(k,c)/(rdry*ws_temp(k,c)*(ws_qv(k,c)+roverrv))
+      ws_nwfaten(k,c) = ws_nwfaten(k,c) - (ws_tend(k, i_pna_rca,c) + ws_tend(k, i_pna_sca,c) + ws_tend(k, i_pna_gca,c) + &
+        ws_tend(k, i_pni_iha,c)) / ws_rho(k,c)
+      ws_nifaten(k,c) = ws_nifaten(k,c) - (ws_tend(k, i_pnd_rcd,c) + ws_tend(k, i_pnd_scd,c) + ws_tend(k, &
+          i_pnd_gcd,c)) / ws_rho(k,c)
     enddo 
     
     ! only updates nwfa, nifa
-    if (present(nwfa1d)) xnwfax = nwfa1d
-    if (present(nifa1d)) xnifax = nifa1d
-    call aerosol_check_and_update(nz, rho=rho, has_nwfa1d=present(nwfa1d), nwfa1d=xnwfax, &
-      has_nifa1d=present(nifa1d), nifa1d=xnifax, &
-      nwfa=nwfa, nifa=nifa, nwfaten=nwfaten, nifaten=nifaten, dt=dt)
+    if (present(nwfa1d)) ws_xnwfax(:,c) = nwfa1d
+    if (present(nifa1d)) ws_xnifax(:,c) = nifa1d
+    call aerosol_check_and_update(nz, rho=ws_rho(:,c), has_nwfa1d=present(nwfa1d), nwfa1d=ws_xnwfax(:,c), &
+      has_nifa1d=present(nifa1d), nifa1d=ws_xnifax(:,c), &
+      nwfa=ws_nwfa(:,c), nifa=ws_nifa(:,c), nwfaten=ws_nwfaten(:,c), nifaten=ws_nifaten(:,c), dt=dt)
 
     ! send temporary arrays to avoid updates to 1d variables at this point
-    xrx = qc1d
-    if (present(nc1d)) xncx = nc1d
-    call cloud_check_and_update_col(nz, rho=rho, l_qc=l_qc, qc1d=xrx, has_nc1d=present(nc1d), &
-      nc1d=xncx, ncsave=ncsave, rc=rc, nc=nc, qcten=qcten, ncten=ncten, ilamc=ilamc, &
-      mvd_c=mvd_c, dt=dt, odt=odt)
+    ws_xrx(:,c) = qc1d
+    if (present(nc1d)) ws_xncx(:,c) = nc1d
+    call cloud_check_and_update_col(nz, rho=ws_rho(:,c), l_qc=ws_l_qc(:,c), qc1d=ws_xrx(:,c), has_nc1d=present(nc1d), &
+      nc1d=ws_xncx(:,c), ncsave=ws_ncsave(:,c), rc=ws_rc(:,c), nc=ws_nc(:,c), qcten=ws_qcten(:,c), ncten=ws_ncten(:,c), &
+          ilamc=ws_ilamc(:,c), &
+      mvd_c=ws_mvd_c(:,c), dt=dt, odt=odt)
 
-    xrx = qr1d
-    xnx = nr1d
-    call rain_check_and_update(nz, rho, l_qr, xrx, xnx, rr, nr, qrten, nrten, ilamr, mvd_r, dt, odt)
+    ws_xrx(:,c) = qr1d
+    ws_xnx(:,c) = nr1d
+    call rain_check_and_update(nz, ws_rho(:,c), ws_l_qr(:,c), ws_xrx(:,c), ws_xnx(:,c), ws_rr(:,c), ws_nr(:,c), &
+        ws_qrten(:,c), ws_nrten(:,c), ws_ilamr(:,c), ws_mvd_r(:,c), dt, odt)
 
-    xrx = qi1d
-    xnx = ni1d
-    call ice_check_and_update_col(nz, rho, l_qi, xrx, xnx, ri, ni, qiten, niten, ilami, dt, odt)
+    ws_xrx(:,c) = qi1d
+    ws_xnx(:,c) = ni1d
+    call ice_check_and_update_col(nz, ws_rho(:,c), ws_l_qi(:,c), ws_xrx(:,c), ws_xnx(:,c), ws_ri(:,c), ws_ni(:,c), &
+        ws_qiten(:,c), ws_niten(:,c), ws_ilami(:,c), dt, odt)
 
-    xrx = qs1d
-    call snow_check_and_update_col(nz, rho, l_qs, xrx, rs, qsten, dt, odt)
+    ws_xrx(:,c) = qs1d
+    call snow_check_and_update_col(nz, ws_rho(:,c), ws_l_qs(:,c), ws_xrx(:,c), ws_rs(:,c), ws_qsten(:,c), dt, odt)
     ! snow moments
     !$acc loop vector private(tc0)
     do k = 1, nz
-      smo0(k) = 0._dp
-      smo1(k) = 0._dp
-      smo2(k) = 0._dp
-      smob(k) = 0._dp
-      smoc(k) = 0._dp
-      smoe(k) = 0._dp
-      smof(k) = 0._dp
-      smog(k) = 0._dp
-      ns(k) = 0._dp
-      if (l_qs(k)) then
-        tc0 = min(-0.1_wp, temp(k)-t0)
-        call snow_moments(rs=rs(k), tc=tc0, &
-          smob=smob(k), smoc=smoc(k), &
-          smo2=smo2(k))
+      ws_smo0(k,c) = 0._dp
+      ws_smo1(k,c) = 0._dp
+      ws_smo2(k,c) = 0._dp
+      ws_smob(k,c) = 0._dp
+      ws_smoc(k,c) = 0._dp
+      ws_smoe(k,c) = 0._dp
+      ws_smof(k,c) = 0._dp
+      ws_smog(k,c) = 0._dp
+      ws_ns(k,c) = 0._dp
+      if (ws_l_qs(k,c)) then
+        tc0 = min(-0.1_wp, ws_temp(k,c)-t0)
+        call snow_moments(rs=ws_rs(k,c), tc=tc0, &
+          smob=ws_smob(k,c), smoc=ws_smoc(k,c), &
+          smo2=ws_smo2(k,c))
       endif 
     enddo
 
-    xrx = qg1d
+    ws_xrx(:,c) = qg1d
     if (has_hail) then
-      xngx = ng1d
-      xqbx = qb1d
+      ws_xngx(:,c) = ng1d
+      ws_xqbx(:,c) = qb1d
     endif
-    call graupel_check_and_update(nz, rho=rho, l_qg=l_qg, qg1d=xrx, has_hail=has_hail, &
-      ng1d=xngx, qb1d=xqbx, rg=rg, ng=ng, rb=rb, idx=idx_bg, qgten=qgten, ngten=ngten, &
-      qbten=qbten, ilamg=ilamg, mvd_g=mvd_g, dt=dt, odt=odt)
+    call graupel_check_and_update(nz, rho=ws_rho(:,c), l_qg=ws_l_qg(:,c), qg1d=ws_xrx(:,c), has_hail=has_hail, &
+      ng1d=ws_xngx(:,c), qb1d=ws_xqbx(:,c), rg=ws_rg(:,c), ng=ws_ng(:,c), rb=ws_rb(:,c), idx=ws_idx_bg(:,c), &
+          qgten=ws_qgten(:,c), ngten=ws_ngten(:,c), &
+      qbten=ws_qbten(:,c), ilamg=ws_ilamg(:,c), mvd_g=ws_mvd_g(:,c), dt=dt, odt=odt)
 
-    call thermo_vars(nz, qv, temp, pres, rho, rhof, rhof2, qvs, delqvs, qvsi, &
-      satw, sati, ssatw, ssati, diffu, visco, vsc2, ocp, lvap, tcond, lvt2, &
+    call thermo_vars(nz, ws_qv(:,c), ws_temp(:,c), ws_pres(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
+        ws_delqvs(:,c), ws_qvsi(:,c), &
+      ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), &
+          ws_ocp(:,c), ws_lvap(:,c), ws_tcond(:,c), ws_lvt2(:,c), &
       supersaturated)
 
     ! after update do cloud condensation / rain evaporation --------------------------------------
     ! cloud condensation
     if (.not. tempo_cfgs%turn_off_micro_flag .and. tempo_cfgs%cloud_condensation_flag) then
-      call cloud_condensation(nz, rho, temp, w1d, ssatw, lvap, tcond, diffu, lvt2, &
-        present(nwfa1d), nwfa, ncsave, qv, qvs, l_qc, rc, nc, tend, dt, odt)
+      call cloud_condensation(nz, ws_rho(:,c), ws_temp(:,c), w1d, ws_ssatw(:,c), ws_lvap(:,c), ws_tcond(:,c), &
+          ws_diffu(:,c), ws_lvt2(:,c), &
+        present(nwfa1d), ws_nwfa(:,c), ws_ncsave(:,c), ws_qv(:,c), ws_qvs(:,c), ws_l_qc(:,c), ws_rc(:,c), ws_nc(:,c), &
+            ws_tend(:,:,c), dt, odt)
 
       !$acc loop vector
       do k = 1, nz
-        qvten(k) = qvten(k) - tend(k, i_prw_vcd)
-        qcten(k) = qcten(k) + tend(k, i_prw_vcd)
-        ncten(k) = ncten(k) + tend(k, i_pnc_wcd)
-        nwfaten(k) = nwfaten(k) - tend(k, i_pnc_wcd)
-        tten(k) = tten(k) + lvap(k)*ocp(k)*tend(k, i_prw_vcd)
+        ws_qvten(k,c) = ws_qvten(k,c) - ws_tend(k, i_prw_vcd,c)
+        ws_qcten(k,c) = ws_qcten(k,c) + ws_tend(k, i_prw_vcd,c)
+        ws_ncten(k,c) = ws_ncten(k,c) + ws_tend(k, i_pnc_wcd,c)
+        ws_nwfaten(k,c) = ws_nwfaten(k,c) - ws_tend(k, i_pnc_wcd,c)
+        ws_tten(k,c) = ws_tten(k,c) + ws_lvap(k,c)*ws_ocp(k,c)*ws_tend(k, i_prw_vcd,c)
       enddo 
 
-      xrx = qc1d
-      if (present(nc1d)) xncx = nc1d
-      call cloud_check_and_update_col(nz, rho=rho, l_qc=l_qc, qc1d=xrx, has_nc1d=present(nc1d), &
-        nc1d=xncx, ncsave=ncsave, rc=rc, nc=nc, qcten=qcten, ncten=ncten, ilamc=ilamc, &
-        mvd_c=mvd_c, dt=dt, odt=odt)
+      ws_xrx(:,c) = qc1d
+      if (present(nc1d)) ws_xncx(:,c) = nc1d
+      call cloud_check_and_update_col(nz, rho=ws_rho(:,c), l_qc=ws_l_qc(:,c), qc1d=ws_xrx(:,c), has_nc1d=present(nc1d), &
+        nc1d=ws_xncx(:,c), ncsave=ws_ncsave(:,c), rc=ws_rc(:,c), nc=ws_nc(:,c), qcten=ws_qcten(:,c), &
+            ncten=ws_ncten(:,c), ilamc=ws_ilamc(:,c), &
+        mvd_c=ws_mvd_c(:,c), dt=dt, odt=odt)
 
       !$acc loop vector
       do k = 1, nz
-        qv(k) = max(min_qv, qv1d(k) + qvten(k)*dt)
-        temp(k) = t1d(k) + tten(k)*dt
-        rho(k) = roverrv*pres(k)/(rdry*temp(k)*(qv(k)+roverrv))
+        ws_qv(k,c) = max(min_qv, qv1d(k) + ws_qvten(k,c)*dt)
+        ws_temp(k,c) = t1d(k) + ws_tten(k,c)*dt
+        ws_rho(k,c) = roverrv*ws_pres(k,c)/(rdry*ws_temp(k,c)*(ws_qv(k,c)+roverrv))
       enddo 
       
-      call thermo_vars(nz, qv, temp, pres, rho, rhof, rhof2, qvs, delqvs, qvsi, &
-      satw, sati, ssatw, ssati, diffu, visco, vsc2, ocp, lvap, tcond, lvt2, &
+      call thermo_vars(nz, ws_qv(:,c), ws_temp(:,c), ws_pres(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), &
+          ws_qvs(:,c), ws_delqvs(:,c), ws_qvsi(:,c), &
+      ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), &
+          ws_ocp(:,c), ws_lvap(:,c), ws_tcond(:,c), ws_lvt2(:,c), &
       supersaturated)
     endif 
 
     ! rain evaporation
     if (.not. tempo_cfgs%turn_off_micro_flag) then
-      call rain_evaporation(nz, rho, temp, ssatw, lvap, tcond, diffu, vsc2, rhof2, &
-        qv, qvs, l_qr, rr, nr, ilamr, tend, odt)
+      call rain_evaporation(nz, ws_rho(:,c), ws_temp(:,c), ws_ssatw(:,c), ws_lvap(:,c), ws_tcond(:,c), ws_diffu(:,c), &
+          ws_vsc2(:,c), ws_rhof2(:,c), &
+        ws_qv(:,c), ws_qvs(:,c), ws_l_qr(:,c), ws_rr(:,c), ws_nr(:,c), ws_ilamr(:,c), ws_tend(:,:,c), odt)
 
       !$acc loop vector
       do k = 1, nz
-        qrten(k) = qrten(k) - tend(k, i_prv_rev)
-        qvten(k) = qvten(k) + tend(k, i_prv_rev)
-        nrten(k) = nrten(k) - tend(k, i_pnr_rev)
-        nwfaten(k) = nwfaten(k) + tend(k, i_pnr_rev)
-        tten(k) = tten(k) - lvap(k)*ocp(k)*tend(k, i_prv_rev)
+        ws_qrten(k,c) = ws_qrten(k,c) - ws_tend(k, i_prv_rev,c)
+        ws_qvten(k,c) = ws_qvten(k,c) + ws_tend(k, i_prv_rev,c)
+        ws_nrten(k,c) = ws_nrten(k,c) - ws_tend(k, i_pnr_rev,c)
+        ws_nwfaten(k,c) = ws_nwfaten(k,c) + ws_tend(k, i_pnr_rev,c)
+        ws_tten(k,c) = ws_tten(k,c) - ws_lvap(k,c)*ws_ocp(k,c)*ws_tend(k, i_prv_rev,c)
       enddo
 
-      xrx = qr1d
-      xnx = nr1d
-      call rain_check_and_update(nz, rho, l_qr, xrx, xnx, rr, nr, qrten, nrten, ilamr, mvd_r, dt, odt)
+      ws_xrx(:,c) = qr1d
+      ws_xnx(:,c) = nr1d
+      call rain_check_and_update(nz, ws_rho(:,c), ws_l_qr(:,c), ws_xrx(:,c), ws_xnx(:,c), ws_rr(:,c), ws_nr(:,c), &
+          ws_qrten(:,c), ws_nrten(:,c), ws_ilamr(:,c), ws_mvd_r(:,c), dt, odt)
 
       !$acc loop vector
       do k = 1, nz
-        qv(k) = max(min_qv, qv1d(k) + qvten(k)*dt)
-        temp(k) = t1d(k) + tten(k)*dt
-        rho(k) = roverrv*pres(k)/(rdry*temp(k)*(qv(k)+roverrv))
+        ws_qv(k,c) = max(min_qv, qv1d(k) + ws_qvten(k,c)*dt)
+        ws_temp(k,c) = t1d(k) + ws_tten(k,c)*dt
+        ws_rho(k,c) = roverrv*ws_pres(k,c)/(rdry*ws_temp(k,c)*(ws_qv(k,c)+roverrv))
       enddo 
         
-      call thermo_vars(nz, qv, temp, pres, rho, rhof, rhof2, qvs, delqvs, qvsi, &
-        satw, sati, ssatw, ssati, diffu, visco, vsc2, ocp, lvap, tcond, lvt2, &
+      call thermo_vars(nz, ws_qv(:,c), ws_temp(:,c), ws_pres(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), &
+          ws_qvs(:,c), ws_delqvs(:,c), ws_qvsi(:,c), &
+        ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), &
+            ws_ocp(:,c), ws_lvap(:,c), ws_tcond(:,c), ws_lvt2(:,c), &
         supersaturated)
     endif 
 
     ! sedimentation ------------------------------------------------------------------------------
     precip_discard = 0._wp
+    ! interface heights for semilagrangian_sedimentation: the same for every species and
+    ! sub-step, so computed once here
+    if (tempo_cfgs%semi_sedi_flag) then
+      ws_sl_zi(1,c) = 0._wp
+      !$acc loop seq
+      do k = 1, nz
+        ws_sl_zi(k+1,c) = ws_sl_zi(k,c) + dz1d(k)
+      enddo
+    endif
     
     ! rain
     ktop_sedi = 1
     substeps_sedi = 1
     semi_sedi_factor = 10._wp
-    if (any(l_qr)) then
-      call rain_fallspeed(nz, rhof=rhof, l_qr=l_qr, rr=rr, ilamr=ilamr, dz1d=dz1d, &
-        vt=vtrr, vtn=vtnr, substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, dt=dt)
+    if (any(ws_l_qr(:,c))) then
+      call rain_fallspeed(nz, rhof=ws_rhof(:,c), l_qr=ws_l_qr(:,c), rr=ws_rr(:,c), ilamr=ws_ilamr(:,c), dz1d=dz1d, &
+        vt=ws_vtrr(:,c), vtn=ws_vtnr(:,c), substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, dt=dt)
 
       if (tempo_cfgs%semi_sedi_flag) then
         substeps_sedi = max(int(substeps_sedi/semi_sedi_factor) + 1, 1)
         do n = 1, substeps_sedi
-          call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=rho, xr=rr, xten=qrten, &
-            vt=vtrr, steps=substeps_sedi, limit=r1, precip=tempo_main_diags%rain_precip, dt=dt, odt=odt, &
-            zi=sl_zi, wi=sl_wi, dza=sl_dza, qa=sl_qa, qmi=sl_qmi, qpi=sl_qpi, za=sl_za, &
-            net_flx=sl_net_flx, precip_flx=sl_precip_flx, rr_save=sl_rr_save)
-          call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=rho, xr=nr, xten=nrten, &
-            vt=vtnr, steps=substeps_sedi, limit=r2, dt=dt, odt=odt, &
-            zi=sl_zi, wi=sl_wi, dza=sl_dza, qa=sl_qa, qmi=sl_qmi, qpi=sl_qpi, za=sl_za, &
-            net_flx=sl_net_flx, precip_flx=sl_precip_flx, rr_save=sl_rr_save)
-          vtrr = 0._wp
-          vtnr = 0._wp
-          xrx = qr1d
-          xnx = nr1d
-          call rain_check_and_update(nz, rho, l_qr, xrx, xnx, rr, nr, qrten, nrten, ilamr, mvd_r, dt, odt) 
-          call rain_fallspeed(nz, rhof=rhof, l_qr=l_qr, rr=rr, ilamr=ilamr, dz1d=dz1d, &
-            vt=vtrr, vtn=vtnr, dt=dt)
+          call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=ws_rho(:,c), xr=ws_rr(:,c), xten=ws_qrten(:,c), &
+            vt=ws_vtrr(:,c), steps=substeps_sedi, limit=r1, precip=tempo_main_diags%rain_precip, dt=dt, odt=odt, &
+            zi=ws_sl_zi(:,c), wi=ws_sl_wi(:,c), dza=ws_sl_dza(:,c), qa=ws_sl_qa(:,c), qmi=ws_sl_qmi(:,c), &
+                qpi=ws_sl_qpi(:,c), za=ws_sl_za(:,c), &
+            rr_save=ws_sl_rr_save(:,c))
+          call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=ws_rho(:,c), xr=ws_nr(:,c), xten=ws_nrten(:,c), &
+            vt=ws_vtnr(:,c), steps=substeps_sedi, limit=r2, precip=precip_discard, dt=dt, odt=odt, &
+            zi=ws_sl_zi(:,c), wi=ws_sl_wi(:,c), dza=ws_sl_dza(:,c), qa=ws_sl_qa(:,c), qmi=ws_sl_qmi(:,c), &
+                qpi=ws_sl_qpi(:,c), za=ws_sl_za(:,c), &
+            rr_save=ws_sl_rr_save(:,c))
+          ws_vtrr(:,c) = 0._wp
+          ws_vtnr(:,c) = 0._wp
+          ws_xrx(:,c) = qr1d
+          ws_xnx(:,c) = nr1d
+          call rain_check_and_update(nz, ws_rho(:,c), ws_l_qr(:,c), ws_xrx(:,c), ws_xnx(:,c), ws_rr(:,c), ws_nr(:,c), &
+              ws_qrten(:,c), ws_nrten(:,c), ws_ilamr(:,c), ws_mvd_r(:,c), dt, odt) 
+          call rain_fallspeed(nz, rhof=ws_rhof(:,c), l_qr=ws_l_qr(:,c), rr=ws_rr(:,c), ilamr=ws_ilamr(:,c), dz1d=dz1d, &
+            vt=ws_vtrr(:,c), vtn=ws_vtnr(:,c), substeps_sedi=substeps_discard, ktop_sedi=ktop_discard, dt=dt)
         enddo 
       else
         do n = 1, substeps_sedi
-          call sedimentation(nz, xr=rr, vt=vtrr, dz1d=dz1d, rho=rho, xten=qrten, limit=r1, &
+          call sedimentation(nz, xr=ws_rr(:,c), vt=ws_vtrr(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_qrten(:,c), limit=r1, &
             steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=tempo_main_diags%rain_precip, dt=dt, &
-          sed_r=sed_r)
-          call sedimentation(nz, xr=nr, vt=vtnr, dz1d=dz1d, rho=rho, xten=nrten, limit=r2, &
+          sed_r=ws_sed_r(:,c))
+          call sedimentation(nz, xr=ws_nr(:,c), vt=ws_vtnr(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_nrten(:,c), limit=r2, &
             steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=precip_discard, dt=dt, &
-          sed_r=sed_r)
+          sed_r=ws_sed_r(:,c))
           ! vtrr = 0._wp
           ! vtnr = 0._wp
           ! xrx = qr1d
@@ -888,52 +1018,57 @@ module module_mp_tempo_main
     ktop_sedi = 1
     substeps_sedi = 1
     semi_sedi_factor = 10._wp
-    if (any(l_qg)) then
-      call graupel_fallspeed(nz, rhof=rhof, rho=rho, visco=visco, &
-        l_qg=l_qg, rg=rg, rb=rb, qb1d=qb1d, idx=idx_bg, ilamg=ilamg, dz1d=dz1d, &
-        vt=vtrg, vtn=vtng, substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, dt=dt)
+    if (any(ws_l_qg(:,c))) then
+      call graupel_fallspeed(nz, rhof=ws_rhof(:,c), rho=ws_rho(:,c), visco=ws_visco(:,c), &
+        l_qg=ws_l_qg(:,c), rg=ws_rg(:,c), rb=ws_rb(:,c), qb1d=qb1d, idx=ws_idx_bg(:,c), ilamg=ws_ilamg(:,c), dz1d=dz1d, &
+        vt=ws_vtrg(:,c), vtn=ws_vtng(:,c), substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, dt=dt)
 
       if (tempo_cfgs%semi_sedi_flag) then 
         substeps_sedi = max(int(substeps_sedi/semi_sedi_factor) + 1, 1)
         do n = 1, substeps_sedi
-          call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=rho, xr=rg, xten=qgten, &
-            vt=vtrg, steps=substeps_sedi, limit=r1, precip=tempo_main_diags%graupel_liquid_equiv_precip, &
+          call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=ws_rho(:,c), xr=ws_rg(:,c), xten=ws_qgten(:,c), &
+            vt=ws_vtrg(:,c), steps=substeps_sedi, limit=r1, precip=tempo_main_diags%graupel_liquid_equiv_precip, &
             dt=dt, odt=odt, &
-            zi=sl_zi, wi=sl_wi, dza=sl_dza, qa=sl_qa, qmi=sl_qmi, qpi=sl_qpi, za=sl_za, &
-            net_flx=sl_net_flx, precip_flx=sl_precip_flx, rr_save=sl_rr_save)
-           call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=rho, xr=ng, xten=ngten, &
-            vt=vtng, steps=substeps_sedi, limit=r2, dt=dt, odt=odt, &
-            zi=sl_zi, wi=sl_wi, dza=sl_dza, qa=sl_qa, qmi=sl_qmi, qpi=sl_qpi, za=sl_za, &
-            net_flx=sl_net_flx, precip_flx=sl_precip_flx, rr_save=sl_rr_save)
-          call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=rho, xr=rb, xten=qbten, &
-            vt=vtrg, steps=substeps_sedi, limit=meters3_to_liters*r1/rho_g(nrhg), dt=dt, odt=odt, &
-            zi=sl_zi, wi=sl_wi, dza=sl_dza, qa=sl_qa, qmi=sl_qmi, qpi=sl_qpi, za=sl_za, &
-            net_flx=sl_net_flx, precip_flx=sl_precip_flx, rr_save=sl_rr_save)
-          vtrg = 0._wp
-          vtng = 0._wp
-          xrx = qg1d
+            zi=ws_sl_zi(:,c), wi=ws_sl_wi(:,c), dza=ws_sl_dza(:,c), qa=ws_sl_qa(:,c), qmi=ws_sl_qmi(:,c), &
+                qpi=ws_sl_qpi(:,c), za=ws_sl_za(:,c), &
+            rr_save=ws_sl_rr_save(:,c))
+           call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=ws_rho(:,c), xr=ws_ng(:,c), xten=ws_ngten(:,c), &
+            vt=ws_vtng(:,c), steps=substeps_sedi, limit=r2, precip=precip_discard, dt=dt, odt=odt, &
+            zi=ws_sl_zi(:,c), wi=ws_sl_wi(:,c), dza=ws_sl_dza(:,c), qa=ws_sl_qa(:,c), qmi=ws_sl_qmi(:,c), &
+                qpi=ws_sl_qpi(:,c), za=ws_sl_za(:,c), &
+            rr_save=ws_sl_rr_save(:,c))
+          call semilagrangian_sedimentation(nz, dz1d=dz1d, rho=ws_rho(:,c), xr=ws_rb(:,c), xten=ws_qbten(:,c), &
+            vt=ws_vtrg(:,c), steps=substeps_sedi, limit=meters3_to_liters*r1/rho_g(nrhg), &
+            precip=precip_discard, dt=dt, odt=odt, &
+            zi=ws_sl_zi(:,c), wi=ws_sl_wi(:,c), dza=ws_sl_dza(:,c), qa=ws_sl_qa(:,c), qmi=ws_sl_qmi(:,c), &
+                qpi=ws_sl_qpi(:,c), za=ws_sl_za(:,c), &
+            rr_save=ws_sl_rr_save(:,c))
+          ws_vtrg(:,c) = 0._wp
+          ws_vtng(:,c) = 0._wp
+          ws_xrx(:,c) = qg1d
           if (has_hail) then
-            xngx = ng1d
-            xqbx = qb1d
+            ws_xngx(:,c) = ng1d
+            ws_xqbx(:,c) = qb1d
           endif
-          call graupel_check_and_update(nz, rho=rho, l_qg=l_qg, qg1d=xrx, has_hail=has_hail, &
-            ng1d=xngx, qb1d=xqbx, rg=rg, ng=ng, rb=rb, idx=idx_bg, qgten=qgten, ngten=ngten, &
-            qbten=qbten, ilamg=ilamg, mvd_g=mvd_g, dt=dt, odt=odt)
-          call graupel_fallspeed(nz, rhof=rhof, rho=rho, visco=visco, &
-            l_qg=l_qg, rg=rg, rb=rb, qb1d=qb1d, idx=idx_bg, ilamg=ilamg, dz1d=dz1d, &
-            vt=vtrg, vtn=vtng, dt=dt)
+          call graupel_check_and_update(nz, rho=ws_rho(:,c), l_qg=ws_l_qg(:,c), qg1d=ws_xrx(:,c), has_hail=has_hail, &
+            ng1d=ws_xngx(:,c), qb1d=ws_xqbx(:,c), rg=ws_rg(:,c), ng=ws_ng(:,c), rb=ws_rb(:,c), idx=ws_idx_bg(:,c), &
+                qgten=ws_qgten(:,c), ngten=ws_ngten(:,c), &
+            qbten=ws_qbten(:,c), ilamg=ws_ilamg(:,c), mvd_g=ws_mvd_g(:,c), dt=dt, odt=odt)
+          call graupel_fallspeed(nz, rhof=ws_rhof(:,c), rho=ws_rho(:,c), visco=ws_visco(:,c), &
+            l_qg=ws_l_qg(:,c), rg=ws_rg(:,c), rb=ws_rb(:,c), qb1d=qb1d, idx=ws_idx_bg(:,c), ilamg=ws_ilamg(:,c), dz1d=dz1d, &
+            vt=ws_vtrg(:,c), vtn=ws_vtng(:,c), dt=dt)
         enddo 
       else
         do n = 1, substeps_sedi
-          call sedimentation(nz, xr=rg, vt=vtrg, dz1d=dz1d, rho=rho, xten=qgten, limit=r1, &
+          call sedimentation(nz, xr=ws_rg(:,c), vt=ws_vtrg(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_qgten(:,c), limit=r1, &
             steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=tempo_main_diags%graupel_liquid_equiv_precip, dt=dt, &
-          sed_r=sed_r)
-          call sedimentation(nz, xr=ng, vt=vtng, dz1d=dz1d, rho=rho, xten=ngten, limit=r2, &
+          sed_r=ws_sed_r(:,c))
+          call sedimentation(nz, xr=ws_ng(:,c), vt=ws_vtng(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_ngten(:,c), limit=r2, &
             steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=precip_discard, dt=dt, &
-          sed_r=sed_r)
-          call sedimentation(nz, xr=rb, vt=vtrg, dz1d=dz1d, rho=rho, xten=qbten, &
+          sed_r=ws_sed_r(:,c))
+          call sedimentation(nz, xr=ws_rb(:,c), vt=ws_vtrg(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_qbten(:,c), &
             limit=meters3_to_liters*r1/rho_g(nrhg), steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=precip_discard, dt=dt, &
-          sed_r=sed_r)
+          sed_r=ws_sed_r(:,c))
           ! vtrg = 0._wp
           ! vtng = 0._wp
           ! xrx = qg1d
@@ -956,109 +1091,116 @@ module module_mp_tempo_main
     ! snow
     ktop_sedi = 1
     substeps_sedi = 1
-    if (any(l_qs)) then
-      call snow_fallspeed(nz, rhof=rhof, l_qs=l_qs, rs=rs, prr_sml=tend(:, i_prr_sml), smob=smob, smoc=smoc, &
-        rr=rr, vtrr=vtrr, dz1d=dz1d, vt=vtrs, vtboost=vtboost, substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, dt=dt)
+    if (any(ws_l_qs(:,c))) then
+      call snow_fallspeed(nz, rhof=ws_rhof(:,c), l_qs=ws_l_qs(:,c), rs=ws_rs(:,c), prr_sml=ws_tend(:, i_prr_sml,c), &
+          smob=ws_smob(:,c), smoc=ws_smoc(:,c), &
+        rr=ws_rr(:,c), vtrr=ws_vtrr(:,c), dz1d=dz1d, vt=ws_vtrs(:,c), vtboost=ws_vtboost(:,c), &
+            substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, dt=dt)
       do n = 1, substeps_sedi
-        call sedimentation(nz, xr=rs, vt=vtrs, dz1d=dz1d, rho=rho, xten=qsten, limit=r1, &
+        call sedimentation(nz, xr=ws_rs(:,c), vt=ws_vtrs(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_qsten(:,c), limit=r1, &
         steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=tempo_main_diags%snow_liquid_equiv_precip, dt=dt, &
-          sed_r=sed_r)
+          sed_r=ws_sed_r(:,c))
       enddo
     endif 
 
     ! ice
     ktop_sedi = 1
     substeps_sedi = 1
-    if (any(l_qi)) then
-      call ice_fallspeed(nz, rhof, l_qi, ri, ilami, dz1d, vtri, vtni, &
+    if (any(ws_l_qi(:,c))) then
+      call ice_fallspeed(nz, ws_rhof(:,c), ws_l_qi(:,c), ws_ri(:,c), ws_ilami(:,c), dz1d, ws_vtri(:,c), ws_vtni(:,c), &
         substeps_sedi, ktop_sedi, dt=dt)
-      call sedimentation(nz, xr=ri, vt=vtri, dz1d=dz1d, rho=rho, xten=qiten, limit=r1, &
+      call sedimentation(nz, xr=ws_ri(:,c), vt=ws_vtri(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_qiten(:,c), limit=r1, &
         steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=tempo_main_diags%ice_liquid_equiv_precip, dt=dt, &
-          sed_r=sed_r)
-      call sedimentation(nz, xr=ni, vt=vtni, dz1d=dz1d, rho=rho, xten=niten, limit=r2, &
+          sed_r=ws_sed_r(:,c))
+      call sedimentation(nz, xr=ws_ni(:,c), vt=ws_vtni(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_niten(:,c), limit=r2, &
         steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=precip_discard, dt=dt, &
-          sed_r=sed_r)
+          sed_r=ws_sed_r(:,c))
     endif 
 
     ! cloud
     ktop_sedi = 1
     substeps_sedi = 1
-    if (any(l_qc)) then
-      call cloud_fallspeed(nz, rhof, w1d, l_qc, rc, nc, ilamc, dz1d, vtrc, vtnc, ktop_sedi)
-      call sedimentation(nz, xr=rc, vt=vtrc, dz1d=dz1d, rho=rho, xten=qcten, limit=r1, &
+    if (any(ws_l_qc(:,c))) then
+      call cloud_fallspeed(nz, ws_rhof(:,c), w1d, ws_l_qc(:,c), ws_rc(:,c), ws_nc(:,c), ws_ilamc(:,c), dz1d, &
+          ws_vtrc(:,c), ws_vtnc(:,c), ktop_sedi)
+      call sedimentation(nz, xr=ws_rc(:,c), vt=ws_vtrc(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_qcten(:,c), limit=r1, &
         steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=tempo_main_diags%cloud_precip, dt=dt, &
-          sed_r=sed_r)
-      call sedimentation(nz, xr=nc, vt=vtnc, dz1d=dz1d, rho=rho, xten=ncten, limit=r2, &
+          sed_r=ws_sed_r(:,c))
+      call sedimentation(nz, xr=ws_nc(:,c), vt=ws_vtnc(:,c), dz1d=dz1d, rho=ws_rho(:,c), xten=ws_ncten(:,c), limit=r2, &
         steps=substeps_sedi, ktop_sedi=ktop_sedi, precip=precip_discard, dt=dt, &
-          sed_r=sed_r)
+          sed_r=ws_sed_r(:,c))
     endif 
 
     ! after sedimentation freeze all cloud water below hgfrz temperature
     ! and melt all cloud ice above freezing
     if (.not. tempo_cfgs%turn_off_micro_flag) then
-      if (present(nc1d)) xncx = nc1d
-      call freeze_cloud_melt_ice(nz, temp=temp, rho=rho, ocp=ocp, lvap=lvap, &
-        qi1d=qi1d, ni1d=ni1d, qiten=qiten, niten=niten, qc1d=qc1d, &
-        has_nc1d=present(nc1d), nc1d=xncx, &
-        qcten=qcten, ncten=ncten, tten=tten, ncsave=ncsave, dt=dt, odt=odt)
+      if (present(nc1d)) ws_xncx(:,c) = nc1d
+      call freeze_cloud_melt_ice(nz, temp=ws_temp(:,c), rho=ws_rho(:,c), ocp=ws_ocp(:,c), lvap=ws_lvap(:,c), &
+        qi1d=qi1d, ni1d=ni1d, qiten=ws_qiten(:,c), niten=ws_niten(:,c), qc1d=qc1d, &
+        has_nc1d=present(nc1d), nc1d=ws_xncx(:,c), &
+        qcten=ws_qcten(:,c), ncten=ws_ncten(:,c), tten=ws_tten(:,c), ncsave=ws_ncsave(:,c), dt=dt, odt=odt)
     endif 
 
     ! final update -------------------------------------------------------------------------------
     !$acc loop vector
     do k = 1, nz
-      t1d(k)  = t1d(k) + tten(k)*dt
-      qv1d(k) = max(min_qv, (qv1d(k) + qvten(k)*dt))
-      rho(k) = roverrv*pres(k)/(rdry*temp(k)*(qv(k)+roverrv))
+      t1d(k)  = t1d(k) + ws_tten(k,c)*dt
+      qv1d(k) = max(min_qv, (qv1d(k) + ws_qvten(k,c)*dt))
+      ws_rho(k,c) = roverrv*ws_pres(k,c)/(rdry*ws_temp(k,c)*(ws_qv(k,c)+roverrv))
       if (present(nwfa1d)) then
-        nwfa1d(k) = max(nwfa_default, min(aero_max, (nwfa1d(k)+nwfaten(k)*dt)))
+        nwfa1d(k) = max(nwfa_default, min(aero_max, (nwfa1d(k)+ws_nwfaten(k,c)*dt)))
       endif 
       if (present(nifa1d)) then
-        nifa1d(k) = max(nifa_default, min(aero_max, (nifa1d(k)+nifaten(k)*dt)))
+        nifa1d(k) = max(nifa_default, min(aero_max, (nifa1d(k)+ws_nifaten(k,c)*dt)))
       endif 
     enddo
     
-    if (present(nc1d)) xncx = nc1d
-    call cloud_check_and_update_col(nz, rho=rho, l_qc=l_qc, qc1d=qc1d, has_nc1d=present(nc1d), &
-      nc1d=xncx, ncsave=ncsave, rc=rc, nc=nc, qcten=qcten, ncten=ncten, ilamc=ilamc, &
-      mvd_c=mvd_c, dt=dt, odt=odt)
-    if (present(nc1d)) nc1d = xncx
+    if (present(nc1d)) ws_xncx(:,c) = nc1d
+    call cloud_check_and_update_col(nz, rho=ws_rho(:,c), l_qc=ws_l_qc(:,c), qc1d=qc1d, has_nc1d=present(nc1d), &
+      nc1d=ws_xncx(:,c), ncsave=ws_ncsave(:,c), rc=ws_rc(:,c), nc=ws_nc(:,c), qcten=ws_qcten(:,c), ncten=ws_ncten(:,c), &
+          ilamc=ws_ilamc(:,c), &
+      mvd_c=ws_mvd_c(:,c), dt=dt, odt=odt)
+    if (present(nc1d)) nc1d = ws_xncx(:,c)
 
-    call rain_check_and_update(nz, rho, l_qr, qr1d, nr1d, rr, nr, qrten, nrten, ilamr, mvd_r, dt, odt)
+    call rain_check_and_update(nz, ws_rho(:,c), ws_l_qr(:,c), qr1d, nr1d, ws_rr(:,c), ws_nr(:,c), ws_qrten(:,c), &
+        ws_nrten(:,c), ws_ilamr(:,c), ws_mvd_r(:,c), dt, odt)
     
-    call ice_check_and_update_col(nz, rho, l_qi, qi1d, ni1d, ri, ni, qiten, niten, ilami, dt, odt)
+    call ice_check_and_update_col(nz, ws_rho(:,c), ws_l_qi(:,c), qi1d, ni1d, ws_ri(:,c), ws_ni(:,c), ws_qiten(:,c), &
+        ws_niten(:,c), ws_ilami(:,c), dt, odt)
     
-    call snow_check_and_update_col(nz, rho, l_qs, qs1d, rs, qsten, dt, odt)
+    call snow_check_and_update_col(nz, ws_rho(:,c), ws_l_qs(:,c), qs1d, ws_rs(:,c), ws_qsten(:,c), dt, odt)
     ! snow moments
     !$acc loop vector private(tc0)
     do k = 1, nz
-      smo0(k) = 0._dp
-      smo1(k) = 0._dp
-      smo2(k) = 0._dp
-      smob(k) = 0._dp
-      smoc(k) = 0._dp
-      smoe(k) = 0._dp
-      smof(k) = 0._dp
-      smog(k) = 0._dp
-      smoz(k) = 0._dp
-      ns(k) = 0._dp
-      if (l_qs(k)) then
-        tc0 = min(-0.1_wp, temp(k)-t0)
-        call snow_moments(rs=rs(k), tc=tc0, &
-          smob=smob(k), smoc=smoc(k), &
-          smo2=smo2(k), smoz=smoz(k))
+      ws_smo0(k,c) = 0._dp
+      ws_smo1(k,c) = 0._dp
+      ws_smo2(k,c) = 0._dp
+      ws_smob(k,c) = 0._dp
+      ws_smoc(k,c) = 0._dp
+      ws_smoe(k,c) = 0._dp
+      ws_smof(k,c) = 0._dp
+      ws_smog(k,c) = 0._dp
+      ws_smoz(k,c) = 0._dp
+      ws_ns(k,c) = 0._dp
+      if (ws_l_qs(k,c)) then
+        tc0 = min(-0.1_wp, ws_temp(k,c)-t0)
+        call snow_moments(rs=ws_rs(k,c), tc=tc0, &
+          smob=ws_smob(k,c), smoc=ws_smoc(k,c), &
+          smo2=ws_smo2(k,c), smoz=ws_smoz(k,c))
       endif 
     enddo
   
     if (has_hail) then
-      xngx = ng1d
-      xqbx = qb1d
+      ws_xngx(:,c) = ng1d
+      ws_xqbx(:,c) = qb1d
     endif
-    call graupel_check_and_update(nz, rho=rho, l_qg=l_qg, qg1d=qg1d, has_hail=has_hail, &
-      ng1d=xngx, qb1d=xqbx, rg=rg, ng=ng, rb=rb, idx=idx_bg, qgten=qgten, ngten=ngten, &
-      qbten=qbten, ilamg=ilamg, mvd_g=mvd_g, dt=dt, odt=odt)
+    call graupel_check_and_update(nz, rho=ws_rho(:,c), l_qg=ws_l_qg(:,c), qg1d=qg1d, has_hail=has_hail, &
+      ng1d=ws_xngx(:,c), qb1d=ws_xqbx(:,c), rg=ws_rg(:,c), ng=ws_ng(:,c), rb=ws_rb(:,c), idx=ws_idx_bg(:,c), &
+          qgten=ws_qgten(:,c), ngten=ws_ngten(:,c), &
+      qbten=ws_qbten(:,c), ilamg=ws_ilamg(:,c), mvd_g=ws_mvd_g(:,c), dt=dt, odt=odt)
     if (has_hail) then
-      ng1d = xngx
-      qb1d = xqbx
+      ng1d = ws_xngx(:,c)
+      qb1d = ws_xqbx(:,c)
     endif
 
     ! diagnostic output --------------------------------------------------------------------------
@@ -1070,26 +1212,26 @@ module module_mp_tempo_main
       tempo_main_diags%graupel_liquid_equiv_precip + tempo_main_diags%rain_precip + r1)
 
     ! freezing rain
-    call freezing_rain(temp=temp(1), rain_precip=tempo_main_diags%rain_precip, &
+    call freezing_rain(temp=ws_temp(1,c), rain_precip=tempo_main_diags%rain_precip, &
       cloud_precip=tempo_main_diags%cloud_precip, &
       frz_rain=tempo_main_diags%frz_rain_precip)
 
     if (tempo_cfgs%cloud_number_mixing_ratio_flag .and. present(cloud_number_mixing_ratio1d)) then
-      cloud_number_mixing_ratio1d = nc*rho
+      cloud_number_mixing_ratio1d = ws_nc(:,c)*ws_rho(:,c)
     endif 
 
     ! median volume diameter of rain and graupel
     if (tempo_cfgs%rain_med_vol_diam_flag .and. present(rain_med_vol_diam1d)) then
-      rain_med_vol_diam1d = mvd_r
+      rain_med_vol_diam1d = ws_mvd_r(:,c)
     endif 
     if (tempo_cfgs%graupel_med_vol_diam_flag .and. present(graupel_med_vol_diam1d)) then
-      graupel_med_vol_diam1d = mvd_g
+      graupel_med_vol_diam1d = ws_mvd_g(:,c)
     endif 
 
     ! max hail diameter
     if (tempo_cfgs%max_hail_diameter_flag .and. present(max_hail_diameter1d)) then
       max_hail_diameter1d = 0._wp
-      call max_hail_diam(rho, rg, ng, ilamg, idx_bg, &
+      call max_hail_diam(ws_rho(:,c), ws_rg(:,c), ws_ng(:,c), ws_ilamg(:,c), ws_idx_bg(:,c), &
         max_hail_diameter1d)
     endif
 
@@ -1097,9 +1239,10 @@ module module_mp_tempo_main
     if (tempo_cfgs%refl10cm_flag .and. present(refl10cm1d)) then
       refl10cm1d = -35._wp
       call reflectivity_10cm_col(nz, tempo_cfgs%refl10cm_from_melting_flag, &
-        temp, l_qr, rr, nr, ilamr, &
-        l_qs, rs, smoc, smob, smoz, l_qg, rg, ng, idx_bg, ilamg, &
-        refl10cm1d, ze_rain, ze_snow, ze_graupel)
+        ws_temp(:,c), ws_l_qr(:,c), ws_rr(:,c), ws_nr(:,c), ws_ilamr(:,c), &
+        ws_l_qs(:,c), ws_rs(:,c), ws_smoc(:,c), ws_smob(:,c), ws_smoz(:,c), ws_l_qg(:,c), ws_rg(:,c), ws_ng(:,c), &
+            ws_idx_bg(:,c), ws_ilamg(:,c), &
+        refl10cm1d, ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c))
     endif 
 
     ! effective radii
@@ -1117,29 +1260,31 @@ module module_mp_tempo_main
       ! because rc, nc, ilamc, and mvd_c will include contributions from 
       ! resolved and explicit clouds and qcten and ncten are zeroed
       if (present(qc_bl1d) .and. present(qcfrac_bl1d)) then
-        xrx = qc1d
-        xncx = nc1d
+        ws_xrx(:,c) = qc1d
+        ws_xncx(:,c) = nc1d
         do k = 1, nz
-          if ((xrx(k) <= r1) .and. & 
+          if ((ws_xrx(k,c) <= r1) .and. & 
             (qc_bl1d(k) > 1.e-9_wp) .and. (qcfrac_bl1d(k) > 0._wp)) then
-            xrx(k) = xrx(k) + qc_bl1d(k) / qcfrac_bl1d(k) ! use in-cloud PBL mass
+            ws_xrx(k,c) = ws_xrx(k,c) + qc_bl1d(k) / qcfrac_bl1d(k) ! use in-cloud PBL mass
           endif 
         enddo 
-        where(xrx <= 1.e-12_wp) xrx = 0._wp
+        where(ws_xrx(:,c) <= 1.e-12_wp) ws_xrx(:,c) = 0._wp
         ! ml prediction (not in OpenACC builds: tempo_init and tempo_run refuse the ML options there)
 #ifndef _OPENACC
-        call get_cloud_number(xrx, qr1d, qi1d, qs1d, pres, temp, w1d, xncx)
+        call get_cloud_number(ws_xrx(:,c), qr1d, qi1d, qs1d, ws_pres(:,c), ws_temp(:,c), w1d, ws_xncx(:,c))
 #endif
       
         ! xrx and xncx have been updated to include pbl contribution -> update ilamc and nc 
         ! for effective radius calculation
-        qcten = 0._wp
-        ncten = 0._wp
-        call cloud_check_and_update_col(nz, rho=rho, l_qc=l_qc, qc1d=xrx, has_nc1d=.true., &
-          nc1d=xncx, ncsave=ncsave, rc=rc, nc=nc, qcten=qcten, ncten=ncten, ilamc=ilamc, &
-          mvd_c=mvd_c, dt=dt, odt=odt)
+        ws_qcten(:,c) = 0._wp
+        ws_ncten(:,c) = 0._wp
+        call cloud_check_and_update_col(nz, rho=ws_rho(:,c), l_qc=ws_l_qc(:,c), qc1d=ws_xrx(:,c), has_nc1d=.true., &
+          nc1d=ws_xncx(:,c), ncsave=ws_ncsave(:,c), rc=ws_rc(:,c), nc=ws_nc(:,c), qcten=ws_qcten(:,c), &
+              ncten=ws_ncten(:,c), ilamc=ws_ilamc(:,c), &
+          mvd_c=ws_mvd_c(:,c), dt=dt, odt=odt)
       endif
-      call effective_radius(temp, l_qc, nc, ilamc, l_qi, ilami, l_qs, rs, &
+      call effective_radius(ws_temp(:,c), ws_l_qc(:,c), ws_nc(:,c), ws_ilamc(:,c), ws_l_qi(:,c), ws_ilami(:,c), &
+          ws_l_qs(:,c), ws_rs(:,c), &
         re_cloud1d, re_ice1d, re_snow1d)
     endif
   end subroutine tempo_main_column
@@ -1930,8 +2075,8 @@ module module_mp_tempo_main
 
 
   subroutine semilagrangian_sedimentation(nz, dz1d, rho, xr, xten, vt, steps, limit, precip, dt, odt, &
-    zi, wi, dza, qa, qmi, qpi, za, net_flx, precip_flx, rr_save)
-    !$acc routine seq
+    zi, wi, dza, qa, qmi, qpi, za, rr_save)
+    !$acc routine vector
     !! semi-lagrangian sedimentation scheme from 
     !! [Juang and Hong (2010)](https://doi.org/10.1175/2009MWR3109.1)
     !!
@@ -1949,39 +2094,51 @@ module module_mp_tempo_main
       orho, dql, dqh
     ! work arrays (sizes size(dz1d)+1, +2 and size(dz1d)), passed in: an automatic array is a
     ! device-heap allocation per call
-    real(wp), dimension(nz+1), intent(inout) :: zi, wi, dza, qa, qmi, qpi
+    ! interface heights (zi(1) = 0, zi(k+1) = zi(k) + dz1d(k)), computed by the caller
+    real(wp), dimension(nz+1), intent(in) :: zi
+    real(wp), dimension(nz+1), intent(inout) :: wi, dza, qa, qmi, qpi
     real(wp), dimension(nz+2), intent(inout) :: za
-    real(wp), dimension(nz), intent(inout) :: net_flx, precip_flx, rr_save
+    real(wp), dimension(nz), intent(inout) :: rr_save
     real(wp), intent(out), optional :: precip
     integer :: k, kk, kb, kt, m
+    logical :: limit_wi
 
-    zi = 0._wp
-    wi = 0._wp
-    dza = 0._wp
-    za = 0._wp
-    qa = 0._wp
-    qmi = 0._wp
-    qpi = 0._wp
-    net_flx = 0._wp
-    precip_flx = 0._wp
-    rr_save = xr
-
-    zi(1) = 0._wp ! zi(1) needs to be zero so zero out explicitly
-    do k = 1, nz
-      zi(k+1) = zi(k) + dz1d(k)
+    ! (GPU: the levels' independent loops vector; the CFL limiter (it reads the level
+    ! above's limited wi) and the precipitation loop sequential. Each level of the remapping
+    ! searches its source layers from the bottom: zi increases, so the first matching layer
+    ! is the one the original search, resumed from the level below's, found. The net and
+    ! accumulated precipitation flux profiles (net_flx, precip_flx) were never read and are
+    ! not computed.)
+    !$acc loop vector
+    do k = 1, nz+1
+      wi(k) = 0._wp
+      dza(k) = 0._wp
+      qa(k) = 0._wp
+      qmi(k) = 0._wp
+      qpi(k) = 0._wp
     enddo
-    
+    !$acc loop vector
+    do k = 1, nz+2
+      za(k) = 0._wp
+    enddo
+    !$acc loop vector
+    do k = 1, nz
+      rr_save(k) = xr(k)
+    enddo
+
     ! 3rd order interpolation to get wi
     fa1 = 9._wp/16._wp
     fa2 = 1._wp/16._wp
     wi(1) = vt(1)
     wi(2) = 0.5_wp*(vt(2)+vt(1))
+    !$acc loop vector
     do k = 3, nz-1
       wi(k) = fa1*(vt(k)+vt(k-1))-fa2*(vt(k+1)+vt(k-2))
     enddo
     wi(nz) = 0.5_wp*(vt(nz)+vt(nz-1))
     wi(nz+1) = vt(nz+1)
 
+    !$acc loop vector
     do k = 2, nz
       if(vt(k) == 0._wp) wi(k) = vt(k-1)
     enddo
@@ -1989,29 +2146,45 @@ module module_mp_tempo_main
     ! diffusivity of wi
     ! con1 should be > 0 and < 1
     con1 = 0.05_wp
+    ! the top-down pass changes wi(k) only where decfl > con1, and decfl at a level reads
+    ! the level above's wi: if no level exceeds con1 with the unchanged wi, the pass changes
+    ! nothing, so it runs only when one does
+    limit_wi = .false.
+    !$acc loop vector private(decfl) reduction(.or.:limit_wi)
     do k = nz, 1, -1
       decfl = (wi(k+1)-wi(k))*dt*(1._wp/real(steps, kind=wp))/dz1d(k)
-      if(decfl > con1) then
-        wi(k) = wi(k+1) - con1*dz1d(k)*odt*real(steps, kind=wp)
-      endif
+      if(decfl > con1) limit_wi = .true.
     enddo
+    if (limit_wi) then
+      !$acc loop seq
+      do k = nz, 1, -1
+        decfl = (wi(k+1)-wi(k))*dt*(1._wp/real(steps, kind=wp))/dz1d(k)
+        if(decfl > con1) then
+          wi(k) = wi(k+1) - con1*dz1d(k)*odt*real(steps, kind=wp)
+        endif
+      enddo
+    endif
 
     ! compute arrival point
+    !$acc loop vector
     do k = 1, nz+1
       za(k) = zi(k) - wi(k)*dt*(1._wp/real(steps, kind=wp))
     enddo
     za(nz+2) = zi(nz+1)
+    !$acc loop vector
     do k = 1, nz+1
       dza(k) = za(k+1)-za(k)
     enddo
 
   ! computer deformation at arrival point
+    !$acc loop vector
     do k = 1, nz
       qa(k) = xr(k)*dz1d(k)/dza(k)
     enddo
     qa(nz+1) = 0._wp
 
     ! estimate values at arrival cell interface with monotone
+    !$acc loop vector private(dip, dim)
     do k = 2, nz
       dip=(qa(k+1)-qa(k))/(dza(k+1)+dza(k))
       dim=(qa(k)-qa(k-1))/(dza(k-1)+dza(k))
@@ -2033,34 +2206,32 @@ module module_mp_tempo_main
     qpi(nz+1) = qa(nz+1)
 
     ! interpolation to regular point
-    kb = 1
-    kt = 1
-    intp : do k = 1, nz
-      kb = max(kb-1,1)
-      kt = max(kt-1,1)
-      ! find kb and kt
-      if(zi(k) >= za(nz+1)) then
-        exit intp
-      else
-        find_kb : do kk = kb, nz
+    ! the original loop exits at the first level with zi(k) >= za(nz+1); zi increases, so
+    ! that is every level from there up: those levels are skipped
+    !$acc loop vector private(kb, kt, kk, m, tl, th, tl2, th2, qqd, qqh, qql, dql, dqh, &
+    !$acc   zsum, qsum, orho)
+    do k = 1, nz
+      if(zi(k) < za(nz+1)) then
+        ! find kb and kt
+        kb = 1
+        !$acc loop seq
+        find_kb : do kk = 1, nz
           if(zi(k) <= za(kk+1)) then
             kb = kk
             exit find_kb
-          else
-            cycle find_kb
           endif
         enddo find_kb
-        find_kt : do kk = kt, nz+2
+        kt = 1
+        !$acc loop seq
+        find_kt : do kk = 1, nz+2
           if(zi(k+1) <= za(kk)) then
             kt = kk
             exit find_kt
-          else  
-            cycle find_kt
           endif
         enddo find_kt
         kt = kt - 1
-        
         ! compute q with piecewise constant method
+
         if(kt == kb) then
           tl = (zi(k)-za(kb))/dza(kb)
           th = (zi(k+1)-za(kb))/dza(kb)
@@ -2079,6 +2250,7 @@ module module_mp_tempo_main
           zsum = (1._wp-tl)*dza(kb)
           qsum = dql*dza(kb)
           if(kt-kb > 1) then
+            !$acc loop seq
             do m = kb+1, kt-1
               zsum = zsum + dza(m)
               qsum = qsum + qa(m) * dza(m)
@@ -2092,43 +2264,34 @@ module module_mp_tempo_main
           qsum = qsum + dqh*dza(kt)
           xr(k) = qsum/zsum
         endif
+        orho = 1._wp / rho(k)
+        xr(k) = max(xr(k), limit)
+        xten(k) = xten(k) + (xr(k) - rr_save(k)) * &
+          orho*odt
       endif
-      orho = 1._wp / rho(k)
-      xr(k) = max(xr(k), limit)
-      xten(k) = xten(k) + (xr(k) - rr_save(k)) * &
-        orho*odt
-    enddo intp
+    enddo
 
+    !$acc loop seq
     precip_loop: do k = 1, nz
       if(za(k) < 0._wp .and. za(k+1) <= 0.0_wp) then
         if (present(precip)) precip = precip + qa(k)*dza(k)
-        net_flx(k) =  qa(k)*dza(k)
       elseif (za(k) < 0._wp .and. za(k+1) > 0._wp) then
         th = (0._wp-za(k))/dza(k)
         th2 = th*th
         qqd = 0.5_wp*(qpi(k)-qmi(k))
         qqh = qqd*th2+qmi(k)*th
         if (present(precip)) precip = precip + qqh*dza(k)
-        net_flx(k) = qqh*dza(k)
         exit precip_loop
       endif
     enddo precip_loop
-
-    ! calculating precipitation fluxes
-    do k = nz, 1, -1
-      if(k == nz) then
-        precip_flx(k) = net_flx(k)
-      else
-        precip_flx(k) = precip_flx(k+1) + net_flx(k)
-      end if
-    enddo
   end subroutine semilagrangian_sedimentation
 
 
   subroutine rain_fallspeed(nz, rhof, l_qr, rr, ilamr, dz1d, vt, vtn, substeps_sedi, ktop_sedi, dt)
-    !$acc routine seq
+    !$acc routine vector
     !! calculates mass and number weighted fall speeds for rain
-    !! and optionally the substepping required and the top k-level of sedimentation
+    !! and the substepping required and the top k-level of sedimentation
+    !! (three passes, same values as the single top-down loop: see snow_fallspeed)
     use module_mp_tempo_params, only : crg, av_r, org3, fv_r, cre
     integer, intent(in) :: nz !! number of vertical levels (explicit-shape dummies: no descriptors)
 
@@ -2137,33 +2300,40 @@ module module_mp_tempo_main
     real(dp), dimension(nz), intent(in) :: ilamr
     logical, dimension(nz), intent(in) :: l_qr
     real(wp), dimension(nz+1), intent(inout) :: vt, vtn
-    integer, intent(out), optional :: substeps_sedi, ktop_sedi
+    ! not optional: an absent optional argument to a routine vector traps on the device
+    integer, intent(out) :: substeps_sedi, ktop_sedi
     real(wp) :: dz_by_vt
     real(dp) :: lamr
-    integer :: k
+    integer :: k, ktop, nsub
 
-    if (present(ktop_sedi)) ktop_sedi = 1
-    if (present(substeps_sedi)) substeps_sedi = 1
+    !$acc loop vector private(lamr)
     do k = nz, 1, -1
       if (rr(k) > r1) then
         lamr = 1._dp / ilamr(k)
         vt(k) = rhof(k)*av_r*crg(6)*org3 * lamr**cre(3) *((lamr+fv_r)**(-cre(6)))
         vtn(k) = rhof(k)*av_r*crg(7)/crg(12) * lamr**cre(12)*((lamr+fv_r)**(-cre(7)))
-      else
+      endif
+    enddo
+    !$acc loop seq
+    do k = nz, 1, -1
+      if (.not. (rr(k) > r1)) then
         vt(k) = vt(k+1)
         vtn(k) = vtn(k+1)
       endif
+    enddo
+    ktop = 1
+    nsub = 1
+    !$acc loop vector private(dz_by_vt) reduction(max:ktop, nsub)
+    do k = nz, 1, -1
       if (max(vt(k), vtn(k)) > 1.e-3_wp) then
-        if (present(ktop_sedi)) ktop_sedi = max(ktop_sedi, k)
+        ktop = max(ktop, k)
         dz_by_vt = dz1d(k) / (max(vt(k), vtn(k)))
-        if (present(substeps_sedi)) then
-          substeps_sedi = max(substeps_sedi, int(dt/dz_by_vt + 1._wp))
-        endif 
+        nsub = max(nsub, int(dt/dz_by_vt + 1._wp))
       endif
     enddo
-    if (present(ktop_sedi)) then
-      if (ktop_sedi == nz) ktop_sedi = nz-1 
-    endif 
+    ktop_sedi = ktop
+    substeps_sedi = nsub
+    if (ktop_sedi == nz) ktop_sedi = nz-1
   end subroutine rain_fallspeed
 
 

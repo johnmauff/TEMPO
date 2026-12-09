@@ -4,6 +4,11 @@ module module_mp_tempo_driver
   use module_mp_tempo_cfgs, only : ty_tempo_cfgs, ty_tempo_table_cfgs
   use module_mp_tempo_params, only : wp, sp, dp, nt_c_l, nt_c_o
   use module_mp_tempo_main, only : tempo_main_host, tempo_main_column, ty_tempo_column_diags, n_tend
+  use module_mp_tempo_workspace, only : tempo_ws_ensure, ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, &
+    ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, &
+    ws_nifa1d, ws_ng1d, ws_qb1d, ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, &
+    ws_refl10cm1d, ws_re_cloud1d, ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, &
+    ws_cloud_number_mixing_ratio1d
   use module_mp_tempo_utils, only : compute_efrw, compute_efsw, compute_drop_evap, qi_aut_qs
   use module_mp_tempo_ml, only : ty_tempo_ml_data, nc_ml_nodes, nc_ml_input, nc_ml_output, &
     nc_ml_trans_mean, nc_ml_trans_var, nc_ml_w00, nc_ml_w01, nc_ml_b00, nc_ml_b01, save_or_read_ml_data
@@ -39,48 +44,6 @@ module module_mp_tempo_driver
   end type
 
 
-#ifdef _OPENACC
-  ! tempo_run_device's per-column arrays, (levels, column) / (levels, n_tend, column):
-  ! allocated and created on the device on first use (tempo_ws_ensure), reused by every
-  ! later call, reallocated only for different levels or more columns; never freed
-  ! (like the lookup tables)
-  real(wp), dimension(:,:), allocatable :: ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, &
-    ws_qs1d, ws_qg1d, ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, &
-    ws_qb1d, ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
-    ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, ws_tten, &
-    ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, ws_niten, ws_nrten, &
-    ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, ws_qv, ws_rho, ws_rhof, ws_rhof2, &
-    ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, ws_ssatw, ws_ssati, ws_diffu, ws_visco, ws_vsc2, &
-    ws_tcond, ws_lvap, ws_ocp, ws_lvt2, ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, ws_rb, ws_ni, ws_nr, &
-    ws_nc, ws_ng, ws_nwfa, ws_nifa, ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, ws_xnx, ws_xncx, ws_xngx, &
-    ws_xqbx, ws_ncsave, ws_xnwfax, ws_xnifax, ws_vtboost, ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, &
-    ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_sed_r, ws_t1_subl, ws_ze_rain, ws_ze_snow, &
-    ws_ze_graupel, ws_sl_net_flx, ws_sl_precip_flx, ws_sl_rr_save, ws_sl_zi, ws_sl_wi, ws_sl_dza, &
-    ws_sl_qa, ws_sl_qmi, ws_sl_qpi, ws_sl_za
-  logical, dimension(:,:), allocatable :: ws_l_qc, ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg
-  integer, dimension(:,:), allocatable :: ws_idx_bg
-  real(dp), dimension(:,:), allocatable :: ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, ws_smob, &
-    ws_smo2, ws_smo1, ws_smo0, ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz
-  real(dp), dimension(:,:,:), allocatable :: ws_tend
-  ! device copies follow allocate/deallocate (declare create): device routines
-  ! (tempo_column_*) reach the workspace without arguments
-  !$acc declare create(ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, &
-  !$acc   ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, ws_qb1d, &
-  !$acc   ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
-  !$acc   ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, &
-  !$acc   ws_tten, ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, &
-  !$acc   ws_niten, ws_nrten, ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, &
-  !$acc   ws_qv, ws_rho, ws_rhof, ws_rhof2, ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, &
-  !$acc   ws_ssatw, ws_ssati, ws_diffu, ws_visco, ws_vsc2, ws_tcond, ws_lvap, ws_ocp, ws_lvt2, &
-  !$acc   ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, ws_rb, ws_ni, ws_nr, ws_nc, ws_ng, ws_nwfa, ws_nifa, &
-  !$acc   ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, ws_xnx, ws_xncx, ws_xngx, ws_xqbx, ws_ncsave, &
-  !$acc   ws_xnwfax, ws_xnifax, ws_vtboost, ws_l_qc, ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg, &
-  !$acc   ws_idx_bg, ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, ws_smob, ws_smo2, ws_smo1, ws_smo0, &
-  !$acc   ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz, ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, &
-  !$acc   ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_tend, ws_sed_r, ws_t1_subl, ws_ze_rain, &
-  !$acc   ws_ze_snow, ws_ze_graupel, ws_sl_net_flx, ws_sl_precip_flx, ws_sl_rr_save, ws_sl_zi, &
-  !$acc   ws_sl_wi, ws_sl_dza, ws_sl_qa, ws_sl_qmi, ws_sl_qpi, ws_sl_za)
-#endif
 
   contains
 
@@ -790,74 +753,6 @@ module module_mp_tempo_driver
 
 
 #ifdef _OPENACC
-  subroutine tempo_ws_ensure(kts, kte, ncol)
-    !! Makes sure the device workspace of tempo_run_device covers levels kts:kte and ncol
-    !! columns; reallocates (and recreates the device copies) only when it does not.
-    integer, intent(in) :: kts, kte, ncol
-
-    if (allocated(ws_t1d)) then
-      if (lbound(ws_t1d, 1) == kts .and. ubound(ws_t1d, 1) == kte .and. &
-        size(ws_t1d, 2) >= ncol) return
-      deallocate(ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, ws_ni1d, &
-        ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, ws_nifa1d, ws_ng1d, ws_qb1d, &
-        ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, ws_refl10cm1d, ws_re_cloud1d, &
-        ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, ws_cloud_number_mixing_ratio1d, ws_tten, &
-        ws_qvten, ws_qcten, ws_qiten, ws_qrten, ws_qsten, ws_qgten, ws_qbten, ws_niten, ws_nrten, &
-        ws_ncten, ws_ngten, ws_nwfaten, ws_nifaten, ws_temp, ws_pres, ws_qv, ws_rho, ws_rhof, &
-        ws_rhof2, ws_qvs, ws_qvsi, ws_delqvs, ws_satw, ws_sati, ws_ssatw, ws_ssati, ws_diffu, &
-        ws_visco, ws_vsc2, ws_tcond, ws_lvap, ws_ocp, ws_lvt2, ws_rc, ws_ri, ws_rr, ws_rs, ws_rg, &
-        ws_rb, ws_ni, ws_nr, ws_nc, ws_ng, ws_nwfa, ws_nifa, ws_mvd_r, ws_mvd_c, ws_mvd_g, ws_xrx, &
-        ws_xnx, ws_xncx, ws_xngx, ws_xqbx, ws_ncsave, ws_xnwfax, ws_xnifax, ws_vtboost, ws_l_qc, &
-        ws_l_qi, ws_l_qr, ws_l_qs, ws_l_qg, ws_idx_bg, ws_ilamc, ws_ilami, ws_ilamr, ws_ilamg, &
-        ws_smob, ws_smo2, ws_smo1, ws_smo0, ws_smoc, ws_smoe, ws_smof, ws_smog, ws_ns, ws_smoz, &
-        ws_vtrr, ws_vtnr, ws_vtrs, ws_vtri, ws_vtni, ws_vtrg, ws_vtng, ws_vtrc, ws_vtnc, ws_tend, &
-        ws_sed_r, ws_t1_subl, ws_ze_rain, ws_ze_snow, ws_ze_graupel, ws_sl_net_flx, &
-        ws_sl_precip_flx, ws_sl_rr_save, ws_sl_zi, ws_sl_wi, ws_sl_dza, ws_sl_qa, ws_sl_qmi, &
-        ws_sl_qpi, ws_sl_za)
-    endif
-    allocate(ws_t1d(kts:kte, ncol), ws_p1d(kts:kte, ncol), ws_qv1d(kts:kte, ncol), &
-      ws_qc1d(kts:kte, ncol), ws_qr1d(kts:kte, ncol), ws_qi1d(kts:kte, ncol), &
-      ws_qs1d(kts:kte, ncol), ws_qg1d(kts:kte, ncol), ws_ni1d(kts:kte, ncol), &
-      ws_nr1d(kts:kte, ncol), ws_w1d(kts:kte, ncol), ws_dz1d(kts:kte, ncol), &
-      ws_nc1d(kts:kte, ncol), ws_nwfa1d(kts:kte, ncol), ws_nifa1d(kts:kte, ncol), &
-      ws_ng1d(kts:kte, ncol), ws_qb1d(kts:kte, ncol), ws_rain_med_vol_diam1d(kts:kte, ncol), &
-      ws_graupel_med_vol_diam1d(kts:kte, ncol), ws_refl10cm1d(kts:kte, ncol), &
-      ws_re_cloud1d(kts:kte, ncol), ws_re_ice1d(kts:kte, ncol), ws_re_snow1d(kts:kte, ncol), &
-      ws_max_hail_diameter1d(kts:kte, ncol), ws_cloud_number_mixing_ratio1d(kts:kte, ncol), &
-      ws_tten(kts:kte, ncol), ws_qvten(kts:kte, ncol), ws_qcten(kts:kte, ncol), &
-      ws_qiten(kts:kte, ncol), ws_qrten(kts:kte, ncol), ws_qsten(kts:kte, ncol), &
-      ws_qgten(kts:kte, ncol), ws_qbten(kts:kte, ncol), ws_niten(kts:kte, ncol), &
-      ws_nrten(kts:kte, ncol), ws_ncten(kts:kte, ncol), ws_ngten(kts:kte, ncol), &
-      ws_nwfaten(kts:kte, ncol), ws_nifaten(kts:kte, ncol), ws_temp(kts:kte, ncol), &
-      ws_pres(kts:kte, ncol), ws_qv(kts:kte, ncol), ws_rho(kts:kte, ncol), ws_rhof(kts:kte, ncol), &
-      ws_rhof2(kts:kte, ncol), ws_qvs(kts:kte, ncol), ws_qvsi(kts:kte, ncol), &
-      ws_delqvs(kts:kte, ncol), ws_satw(kts:kte, ncol), ws_sati(kts:kte, ncol), &
-      ws_ssatw(kts:kte, ncol), ws_ssati(kts:kte, ncol), ws_diffu(kts:kte, ncol), &
-      ws_visco(kts:kte, ncol), ws_vsc2(kts:kte, ncol), ws_tcond(kts:kte, ncol), &
-      ws_lvap(kts:kte, ncol), ws_ocp(kts:kte, ncol), ws_lvt2(kts:kte, ncol), ws_rc(kts:kte, ncol), &
-      ws_ri(kts:kte, ncol), ws_rr(kts:kte, ncol), ws_rs(kts:kte, ncol), ws_rg(kts:kte, ncol), &
-      ws_rb(kts:kte, ncol), ws_ni(kts:kte, ncol), ws_nr(kts:kte, ncol), ws_nc(kts:kte, ncol), &
-      ws_ng(kts:kte, ncol), ws_nwfa(kts:kte, ncol), ws_nifa(kts:kte, ncol), &
-      ws_mvd_r(kts:kte, ncol), ws_mvd_c(kts:kte, ncol), ws_mvd_g(kts:kte, ncol), &
-      ws_xrx(kts:kte, ncol), ws_xnx(kts:kte, ncol), ws_xncx(kts:kte, ncol), ws_xngx(kts:kte, ncol), &
-      ws_xqbx(kts:kte, ncol), ws_ncsave(kts:kte, ncol), ws_xnwfax(kts:kte, ncol), &
-      ws_xnifax(kts:kte, ncol), ws_vtboost(kts:kte, ncol), ws_l_qc(kts:kte, ncol), &
-      ws_l_qi(kts:kte, ncol), ws_l_qr(kts:kte, ncol), ws_l_qs(kts:kte, ncol), &
-      ws_l_qg(kts:kte, ncol), ws_idx_bg(kts:kte, ncol), ws_ilamc(kts:kte, ncol), &
-      ws_ilami(kts:kte, ncol), ws_ilamr(kts:kte, ncol), ws_ilamg(kts:kte, ncol), &
-      ws_smob(kts:kte, ncol), ws_smo2(kts:kte, ncol), ws_smo1(kts:kte, ncol), &
-      ws_smo0(kts:kte, ncol), ws_smoc(kts:kte, ncol), ws_smoe(kts:kte, ncol), &
-      ws_smof(kts:kte, ncol), ws_smog(kts:kte, ncol), ws_ns(kts:kte, ncol), ws_smoz(kts:kte, ncol), &
-      ws_vtrr(kts:kte+1, ncol), ws_vtnr(kts:kte+1, ncol), ws_vtrs(kts:kte+1, ncol), &
-      ws_vtri(kts:kte+1, ncol), ws_vtni(kts:kte+1, ncol), ws_vtrg(kts:kte+1, ncol), &
-      ws_vtng(kts:kte+1, ncol), ws_vtrc(kts:kte+1, ncol), ws_vtnc(kts:kte+1, ncol), &
-      ws_tend(1:kte-kts+1, n_tend, ncol), ws_sed_r(kts:kte, ncol), ws_t1_subl(kts:kte, ncol), &
-      ws_ze_rain(kts:kte, ncol), ws_ze_snow(kts:kte, ncol), ws_ze_graupel(kts:kte, ncol), &
-      ws_sl_net_flx(kts:kte, ncol), ws_sl_precip_flx(kts:kte, ncol), ws_sl_rr_save(kts:kte, ncol), &
-      ws_sl_zi(kts:kte+1, ncol), ws_sl_wi(kts:kte+1, ncol), ws_sl_dza(kts:kte+1, ncol), &
-      ws_sl_qa(kts:kte+1, ncol), ws_sl_qmi(kts:kte+1, ncol), ws_sl_qpi(kts:kte+1, ncol), &
-      ws_sl_za(kts:kte+2, ncol))
-  end subroutine tempo_ws_ensure
 
   subroutine tempo_run_device(tempo_cfgs, dt, is_first_step, use_temperature, nc_single_moment, &
     t, th, pii, p, w, dz, qv, qc, qr, qi, qs, qg, ni, nr, nc, nwfa, nifa, ng, qb, &
@@ -1123,8 +1018,8 @@ module module_mp_tempo_driver
     !$acc routine vector
     !! tempo_run_device's call of tempo_main_column for column c of the device workspace,
     !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars instead of ~135 addresses: the kernel frame held one argument
-    !! block per call site (4) and the sub-step loop's spills (stack 9.5 KB/thread, perf58)
+    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
+    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
     integer, intent(in) :: c, i, j, kts, kte
     real(wp), intent(in) :: dt, nc_single_moment
     type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
@@ -1132,26 +1027,7 @@ module module_mp_tempo_driver
     type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
     logical, intent(out) :: w_has_micro
 
-    call tempo_main_column( &
-      ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), ws_qiten(:,c), ws_qrten(:,c), &
-      ws_qsten(:,c), ws_qgten(:,c), ws_qbten(:,c), ws_niten(:,c), ws_nrten(:,c), &
-      ws_ncten(:,c), ws_ngten(:,c), ws_nwfaten(:,c), ws_nifaten(:,c), ws_temp(:,c), &
-      ws_pres(:,c), ws_qv(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
-      ws_qvsi(:,c), ws_delqvs(:,c), ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), &
-      ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), ws_tcond(:,c), &
-      ws_lvap(:,c), ws_ocp(:,c), ws_lvt2(:,c), ws_rc(:,c), ws_ri(:,c), ws_rr(:,c), &
-      ws_rs(:,c), ws_rg(:,c), ws_rb(:,c), ws_ni(:,c), ws_nr(:,c), ws_nc(:,c), ws_ng(:,c), &
-      ws_nwfa(:,c), ws_nifa(:,c), ws_mvd_r(:,c), ws_mvd_c(:,c), ws_mvd_g(:,c), ws_xrx(:,c), &
-      ws_xnx(:,c), ws_xncx(:,c), ws_xngx(:,c), ws_xqbx(:,c), ws_ncsave(:,c), ws_xnwfax(:,c), &
-      ws_xnifax(:,c), ws_vtboost(:,c), ws_l_qc(:,c), ws_l_qi(:,c), ws_l_qr(:,c), &
-      ws_l_qs(:,c), ws_l_qg(:,c), ws_idx_bg(:,c), ws_ilamc(:,c), ws_ilami(:,c), &
-      ws_ilamr(:,c), ws_ilamg(:,c), ws_smob(:,c), ws_smo2(:,c), ws_smo1(:,c), ws_smo0(:,c), &
-      ws_smoc(:,c), ws_smoe(:,c), ws_smof(:,c), ws_smog(:,c), ws_ns(:,c), ws_smoz(:,c), &
-      ws_vtrr(:,c), ws_vtnr(:,c), ws_vtrs(:,c), ws_vtri(:,c), ws_vtni(:,c), ws_vtrg(:,c), &
-      ws_vtng(:,c), ws_vtrc(:,c), ws_vtnc(:,c), ws_tend(:,:,c), ws_sed_r(:,c), &
-      ws_t1_subl(:,c), ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c), ws_sl_zi(:,c), &
-      ws_sl_wi(:,c), ws_sl_dza(:,c), ws_sl_qa(:,c), ws_sl_qmi(:,c), ws_sl_qpi(:,c), &
-      ws_sl_za(:,c), ws_sl_net_flx(:,c), ws_sl_precip_flx(:,c), ws_sl_rr_save(:,c), &
+    call tempo_main_column(c, &
       tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
       qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
       qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
@@ -1171,8 +1047,8 @@ module module_mp_tempo_driver
     !$acc routine vector
     !! tempo_run_device's call of tempo_main_column for column c of the device workspace,
     !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars instead of ~135 addresses: the kernel frame held one argument
-    !! block per call site (4) and the sub-step loop's spills (stack 9.5 KB/thread, perf58)
+    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
+    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
     integer, intent(in) :: c, i, j, kts, kte
     real(wp), intent(in) :: dt, nc_single_moment
     type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
@@ -1180,26 +1056,7 @@ module module_mp_tempo_driver
     type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
     logical, intent(out) :: w_has_micro
 
-    call tempo_main_column( &
-      ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), ws_qiten(:,c), ws_qrten(:,c), &
-      ws_qsten(:,c), ws_qgten(:,c), ws_qbten(:,c), ws_niten(:,c), ws_nrten(:,c), &
-      ws_ncten(:,c), ws_ngten(:,c), ws_nwfaten(:,c), ws_nifaten(:,c), ws_temp(:,c), &
-      ws_pres(:,c), ws_qv(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
-      ws_qvsi(:,c), ws_delqvs(:,c), ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), &
-      ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), ws_tcond(:,c), &
-      ws_lvap(:,c), ws_ocp(:,c), ws_lvt2(:,c), ws_rc(:,c), ws_ri(:,c), ws_rr(:,c), &
-      ws_rs(:,c), ws_rg(:,c), ws_rb(:,c), ws_ni(:,c), ws_nr(:,c), ws_nc(:,c), ws_ng(:,c), &
-      ws_nwfa(:,c), ws_nifa(:,c), ws_mvd_r(:,c), ws_mvd_c(:,c), ws_mvd_g(:,c), ws_xrx(:,c), &
-      ws_xnx(:,c), ws_xncx(:,c), ws_xngx(:,c), ws_xqbx(:,c), ws_ncsave(:,c), ws_xnwfax(:,c), &
-      ws_xnifax(:,c), ws_vtboost(:,c), ws_l_qc(:,c), ws_l_qi(:,c), ws_l_qr(:,c), &
-      ws_l_qs(:,c), ws_l_qg(:,c), ws_idx_bg(:,c), ws_ilamc(:,c), ws_ilami(:,c), &
-      ws_ilamr(:,c), ws_ilamg(:,c), ws_smob(:,c), ws_smo2(:,c), ws_smo1(:,c), ws_smo0(:,c), &
-      ws_smoc(:,c), ws_smoe(:,c), ws_smof(:,c), ws_smog(:,c), ws_ns(:,c), ws_smoz(:,c), &
-      ws_vtrr(:,c), ws_vtnr(:,c), ws_vtrs(:,c), ws_vtri(:,c), ws_vtni(:,c), ws_vtrg(:,c), &
-      ws_vtng(:,c), ws_vtrc(:,c), ws_vtnc(:,c), ws_tend(:,:,c), ws_sed_r(:,c), &
-      ws_t1_subl(:,c), ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c), ws_sl_zi(:,c), &
-      ws_sl_wi(:,c), ws_sl_dza(:,c), ws_sl_qa(:,c), ws_sl_qmi(:,c), ws_sl_qpi(:,c), &
-      ws_sl_za(:,c), ws_sl_net_flx(:,c), ws_sl_precip_flx(:,c), ws_sl_rr_save(:,c), &
+    call tempo_main_column(c, &
       tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
       qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
       qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
@@ -1219,8 +1076,8 @@ module module_mp_tempo_driver
     !$acc routine vector
     !! tempo_run_device's call of tempo_main_column for column c of the device workspace,
     !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars instead of ~135 addresses: the kernel frame held one argument
-    !! block per call site (4) and the sub-step loop's spills (stack 9.5 KB/thread, perf58)
+    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
+    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
     integer, intent(in) :: c, i, j, kts, kte
     real(wp), intent(in) :: dt, nc_single_moment
     type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
@@ -1228,26 +1085,7 @@ module module_mp_tempo_driver
     type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
     logical, intent(out) :: w_has_micro
 
-    call tempo_main_column( &
-      ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), ws_qiten(:,c), ws_qrten(:,c), &
-      ws_qsten(:,c), ws_qgten(:,c), ws_qbten(:,c), ws_niten(:,c), ws_nrten(:,c), &
-      ws_ncten(:,c), ws_ngten(:,c), ws_nwfaten(:,c), ws_nifaten(:,c), ws_temp(:,c), &
-      ws_pres(:,c), ws_qv(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
-      ws_qvsi(:,c), ws_delqvs(:,c), ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), &
-      ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), ws_tcond(:,c), &
-      ws_lvap(:,c), ws_ocp(:,c), ws_lvt2(:,c), ws_rc(:,c), ws_ri(:,c), ws_rr(:,c), &
-      ws_rs(:,c), ws_rg(:,c), ws_rb(:,c), ws_ni(:,c), ws_nr(:,c), ws_nc(:,c), ws_ng(:,c), &
-      ws_nwfa(:,c), ws_nifa(:,c), ws_mvd_r(:,c), ws_mvd_c(:,c), ws_mvd_g(:,c), ws_xrx(:,c), &
-      ws_xnx(:,c), ws_xncx(:,c), ws_xngx(:,c), ws_xqbx(:,c), ws_ncsave(:,c), ws_xnwfax(:,c), &
-      ws_xnifax(:,c), ws_vtboost(:,c), ws_l_qc(:,c), ws_l_qi(:,c), ws_l_qr(:,c), &
-      ws_l_qs(:,c), ws_l_qg(:,c), ws_idx_bg(:,c), ws_ilamc(:,c), ws_ilami(:,c), &
-      ws_ilamr(:,c), ws_ilamg(:,c), ws_smob(:,c), ws_smo2(:,c), ws_smo1(:,c), ws_smo0(:,c), &
-      ws_smoc(:,c), ws_smoe(:,c), ws_smof(:,c), ws_smog(:,c), ws_ns(:,c), ws_smoz(:,c), &
-      ws_vtrr(:,c), ws_vtnr(:,c), ws_vtrs(:,c), ws_vtri(:,c), ws_vtni(:,c), ws_vtrg(:,c), &
-      ws_vtng(:,c), ws_vtrc(:,c), ws_vtnc(:,c), ws_tend(:,:,c), ws_sed_r(:,c), &
-      ws_t1_subl(:,c), ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c), ws_sl_zi(:,c), &
-      ws_sl_wi(:,c), ws_sl_dza(:,c), ws_sl_qa(:,c), ws_sl_qmi(:,c), ws_sl_qpi(:,c), &
-      ws_sl_za(:,c), ws_sl_net_flx(:,c), ws_sl_precip_flx(:,c), ws_sl_rr_save(:,c), &
+    call tempo_main_column(c, &
       tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
       qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
       qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
@@ -1267,8 +1105,8 @@ module module_mp_tempo_driver
     !$acc routine vector
     !! tempo_run_device's call of tempo_main_column for column c of the device workspace,
     !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars instead of ~135 addresses: the kernel frame held one argument
-    !! block per call site (4) and the sub-step loop's spills (stack 9.5 KB/thread, perf58)
+    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
+    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
     integer, intent(in) :: c, i, j, kts, kte
     real(wp), intent(in) :: dt, nc_single_moment
     type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
@@ -1276,26 +1114,7 @@ module module_mp_tempo_driver
     type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
     logical, intent(out) :: w_has_micro
 
-    call tempo_main_column( &
-      ws_tten(:,c), ws_qvten(:,c), ws_qcten(:,c), ws_qiten(:,c), ws_qrten(:,c), &
-      ws_qsten(:,c), ws_qgten(:,c), ws_qbten(:,c), ws_niten(:,c), ws_nrten(:,c), &
-      ws_ncten(:,c), ws_ngten(:,c), ws_nwfaten(:,c), ws_nifaten(:,c), ws_temp(:,c), &
-      ws_pres(:,c), ws_qv(:,c), ws_rho(:,c), ws_rhof(:,c), ws_rhof2(:,c), ws_qvs(:,c), &
-      ws_qvsi(:,c), ws_delqvs(:,c), ws_satw(:,c), ws_sati(:,c), ws_ssatw(:,c), &
-      ws_ssati(:,c), ws_diffu(:,c), ws_visco(:,c), ws_vsc2(:,c), ws_tcond(:,c), &
-      ws_lvap(:,c), ws_ocp(:,c), ws_lvt2(:,c), ws_rc(:,c), ws_ri(:,c), ws_rr(:,c), &
-      ws_rs(:,c), ws_rg(:,c), ws_rb(:,c), ws_ni(:,c), ws_nr(:,c), ws_nc(:,c), ws_ng(:,c), &
-      ws_nwfa(:,c), ws_nifa(:,c), ws_mvd_r(:,c), ws_mvd_c(:,c), ws_mvd_g(:,c), ws_xrx(:,c), &
-      ws_xnx(:,c), ws_xncx(:,c), ws_xngx(:,c), ws_xqbx(:,c), ws_ncsave(:,c), ws_xnwfax(:,c), &
-      ws_xnifax(:,c), ws_vtboost(:,c), ws_l_qc(:,c), ws_l_qi(:,c), ws_l_qr(:,c), &
-      ws_l_qs(:,c), ws_l_qg(:,c), ws_idx_bg(:,c), ws_ilamc(:,c), ws_ilami(:,c), &
-      ws_ilamr(:,c), ws_ilamg(:,c), ws_smob(:,c), ws_smo2(:,c), ws_smo1(:,c), ws_smo0(:,c), &
-      ws_smoc(:,c), ws_smoe(:,c), ws_smof(:,c), ws_smog(:,c), ws_ns(:,c), ws_smoz(:,c), &
-      ws_vtrr(:,c), ws_vtnr(:,c), ws_vtrs(:,c), ws_vtri(:,c), ws_vtni(:,c), ws_vtrg(:,c), &
-      ws_vtng(:,c), ws_vtrc(:,c), ws_vtnc(:,c), ws_tend(:,:,c), ws_sed_r(:,c), &
-      ws_t1_subl(:,c), ws_ze_rain(:,c), ws_ze_snow(:,c), ws_ze_graupel(:,c), ws_sl_zi(:,c), &
-      ws_sl_wi(:,c), ws_sl_dza(:,c), ws_sl_qa(:,c), ws_sl_qmi(:,c), ws_sl_qpi(:,c), &
-      ws_sl_za(:,c), ws_sl_net_flx(:,c), ws_sl_precip_flx(:,c), ws_sl_rr_save(:,c), &
+    call tempo_main_column(c, &
       tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
       qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
       qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
