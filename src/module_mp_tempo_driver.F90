@@ -554,7 +554,7 @@ module module_mp_tempo_driver
 
     logical :: use_temperature
 
-    call tempo_diags_ensure(tempo_cfgs, tempo_diags, its, ite, jts, jte, kts, kte)
+    call tempo_diags_ensure(tempo_cfgs, tempo_diags, its, ite, jts, jte, kts, kte, reset=.false.)
     if (present(t)) then
       use_temperature = .true.
     elseif (present(th) .and. present(pii)) then
@@ -600,13 +600,20 @@ module module_mp_tempo_driver
 #endif
 
 
-  subroutine tempo_diags_ensure(tempo_cfgs, tempo_diags, its, ite, jts, jte, kts, kte)
+  subroutine tempo_diags_ensure(tempo_cfgs, tempo_diags, its, ite, jts, jte, kts, kte, reset)
     !! Allocates the tempo_diags arrays the configuration asks for (and, with OpenACC, their
     !! device copies), or resets them on the host if they exist: the start of every tempo_run
     !! and tempo_run_subcycled call.
     type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
     type(ty_tempo_driver_diags), intent(inout) :: tempo_diags
     integer, intent(in) :: its, ite, jts, jte, kts, kte
+    !! reset existing arrays on the host (default); .false. where the device kernel writes every
+    !! element of the device copies anyway (tempo_run_subcycled), so the host fill is skipped
+    logical, intent(in), optional :: reset
+    logical :: do_reset
+
+    do_reset = .true.
+    if (present(reset)) do_reset = reset
 
     ! allocate diagnostics
     ! OpenACC: each array is also created on the device when it is allocated and stays there
@@ -618,7 +625,7 @@ module module_mp_tempo_driver
       if (.not. allocated(tempo_diags%cloud_number_mixing_ratio)) then
         allocate(tempo_diags%cloud_number_mixing_ratio(its:ite, kts:kte, jts:jte), source=0._wp)
         !$acc enter data create(tempo_diags%cloud_number_mixing_ratio)
-      else
+      elseif (do_reset) then
         tempo_diags%cloud_number_mixing_ratio = 0._wp
       endif
     endif
@@ -627,7 +634,7 @@ module module_mp_tempo_driver
       if (.not. allocated(tempo_diags%rain_med_vol_diam)) then
         allocate(tempo_diags%rain_med_vol_diam(its:ite, kts:kte, jts:jte), source=0._wp)
         !$acc enter data create(tempo_diags%rain_med_vol_diam)
-      else
+      elseif (do_reset) then
         tempo_diags%rain_med_vol_diam = 0._wp
       endif
     endif
@@ -636,7 +643,7 @@ module module_mp_tempo_driver
       if (.not. allocated(tempo_diags%graupel_med_vol_diam)) then
         allocate(tempo_diags%graupel_med_vol_diam(its:ite, kts:kte, jts:jte), source=0._wp)
         !$acc enter data create(tempo_diags%graupel_med_vol_diam)
-      else
+      elseif (do_reset) then
         tempo_diags%graupel_med_vol_diam = 0._wp
       endif
     endif
@@ -645,7 +652,7 @@ module module_mp_tempo_driver
       if (.not. allocated(tempo_diags%refl10cm)) then
         allocate(tempo_diags%refl10cm(its:ite, kts:kte, jts:jte), source=-35._wp)
         !$acc enter data create(tempo_diags%refl10cm)
-      else
+      elseif (do_reset) then
         tempo_diags%refl10cm = -35._wp
       endif
     endif
@@ -654,7 +661,7 @@ module module_mp_tempo_driver
       if (.not. allocated(tempo_diags%re_cloud)) then
         allocate(tempo_diags%re_cloud(its:ite, kts:kte, jts:jte), source=0._wp)
         !$acc enter data create(tempo_diags%re_cloud)
-      else
+      elseif (do_reset) then
         tempo_diags%re_cloud = 0._wp
       endif
     endif
@@ -663,7 +670,7 @@ module module_mp_tempo_driver
       if (.not. allocated(tempo_diags%re_ice)) then
         allocate(tempo_diags%re_ice(its:ite, kts:kte, jts:jte), source=0._wp)
         !$acc enter data create(tempo_diags%re_ice)
-      else
+      elseif (do_reset) then
         tempo_diags%re_ice = 0._wp
       endif
     endif
@@ -672,7 +679,7 @@ module module_mp_tempo_driver
       if (.not. allocated(tempo_diags%re_snow)) then
         allocate(tempo_diags%re_snow(its:ite, kts:kte, jts:jte), source=0._wp)
         !$acc enter data create(tempo_diags%re_snow)
-      else
+      elseif (do_reset) then
         tempo_diags%re_snow = 0._wp
       endif
     endif
@@ -684,7 +691,7 @@ module module_mp_tempo_driver
         !$acc enter data create(tempo_diags%max_hail_diameter_sfc)
         allocate(tempo_diags%max_hail_diameter_column(its:ite, jts:jte), source=0._wp)
         !$acc enter data create(tempo_diags%max_hail_diameter_column)
-      else
+      elseif (do_reset) then
         tempo_diags%max_hail_diameter_sfc = 0._wp
         tempo_diags%max_hail_diameter_column = 0._wp
       endif
@@ -704,7 +711,7 @@ module module_mp_tempo_driver
       !$acc enter data create(tempo_diags%frozen_fraction)
       allocate(tempo_diags%frz_rain_precip(its:ite, jts:jte), source=0._wp)
       !$acc enter data create(tempo_diags%frz_rain_precip)
-    else
+    elseif (do_reset) then
       tempo_diags%rain_precip = 0._wp
       tempo_diags%ice_liquid_equiv_precip = 0._wp
       tempo_diags%snow_liquid_equiv_precip = 0._wp
