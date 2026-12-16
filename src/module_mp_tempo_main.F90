@@ -1652,9 +1652,10 @@ module module_mp_tempo_main
     integer, dimension(nz), intent(inout) :: idx
     integer :: k
     real(dp) :: lamg, ygra1, zans1, n0_exp, lam_exp
+    real(wp) :: vol_max
     logical :: hit_limit
 
-    !$acc loop vector private(lamg, ygra1, zans1, n0_exp, lam_exp, hit_limit)
+    !$acc loop vector private(lamg, ygra1, zans1, n0_exp, lam_exp, hit_limit, vol_max)
     do k = 1, nz
       hit_limit = .false.
       if (qg1d(k)+qgten(k)*dt > r1) then
@@ -1667,9 +1668,17 @@ module module_mp_tempo_main
         if (has_hail) then
           ng(k) = max(r2, (ng1d(k)+ngten(k)*dt)*rho(k))
           ! qb1d is L/kg and rb is L/m^3
+          ! density bin: nint(density/100)+1. A volume clamped at the lowest density
+          ! (rho_g(1) = 50) gives exactly 0.5 in exact arithmetic, a tie that rounding
+          ! decides either way (CPU and GPU differed): it gets bin 1, the density it has.
+          vol_max = rg(k)*meters3_to_liters/rho_g(1)
           rb(k) = min(max(rg(k)*meters3_to_liters/rho_g(nrhg), &
-            (qb1d(k)+qbten(k)*dt)*rho(k)), rg(k)*meters3_to_liters/rho_g(1))
-          idx(k) = max(1, min(nint(10._wp*rg(k)/rb(k))+1, nrhg))
+            (qb1d(k)+qbten(k)*dt)*rho(k)), vol_max)
+          if (rb(k) >= vol_max) then
+            idx(k) = 1
+          else
+            idx(k) = max(1, min(nint(10._wp*rg(k)/rb(k))+1, nrhg))
+          endif
 
           ! check number
           if (ng(k) <= r2) then
@@ -1696,9 +1705,15 @@ module module_mp_tempo_main
 
           if (hit_limit) ngten(k) = (ng(k)/rho(k) - ng1d(k)) * odt
           ng1d(k) = cgg(2,1)*ogg3*qg1d(k)*lamg**bm_g / am_g(idx(k))
+          ! density bin as above: a volume clamped at the lowest density gets bin 1
+          vol_max = meters3_to_liters*qg1d(k)/rho_g(1)
           qb1d(k) = min(max(qg1d(k)*meters3_to_liters/rho_g(nrhg), &
-            qb1d(k)+qbten(k)*dt), meters3_to_liters*qg1d(k)/rho_g(1))
-          idx(k) = max(1, min(nint(10._wp*qg1d(k)/qb1d(k))+1, nrhg))
+            qb1d(k)+qbten(k)*dt), vol_max)
+          if (qb1d(k) >= vol_max) then
+            idx(k) = 1
+          else
+            idx(k) = max(1, min(nint(10._wp*qg1d(k)/qb1d(k))+1, nrhg))
+          endif
         else
           idx(k) = idx_bg1
           ygra1 = log10(max(1.e-9_dp, real(rg(k), kind=dp)))
