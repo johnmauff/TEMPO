@@ -1720,8 +1720,8 @@ module module_mp_tempo_main
     semi_sedi_factor = 10._wp
     if (any(ws_l_qg(:,c))) then
       call graupel_fallspeed(nz, rhof=ws_rhof(:,c), rho=ws_rho(:,c), visco=ws_visco(:,c), &
-        l_qg=ws_l_qg(:,c), rg=ws_rg(:,c), rb=ws_rb(:,c), qb1d=qb1d, idx=ws_idx_bg(:,c), ilamg=ws_ilamg(:,c), dz1d=dz1d, &
-        vt=ws_vtrg(:,c), vtn=ws_vtng(:,c), substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, dt=dt)
+        l_qg=ws_l_qg(:,c), rg=ws_rg(:,c), rb=ws_rb(:,c), has_qb=present(qb1d), idx=ws_idx_bg(:,c), ilamg=ws_ilamg(:,c), &
+        dz1d=dz1d, vt=ws_vtrg(:,c), vtn=ws_vtng(:,c), substeps_sedi=substeps_sedi, ktop_sedi=ktop_sedi, dt=dt)
 
       if (tempo_cfgs%semi_sedi_flag) then 
         substeps_sedi = max(int(substeps_sedi/semi_sedi_factor) + 1, 1)
@@ -1755,8 +1755,9 @@ module module_mp_tempo_main
                 qgten=ws_qgten(:,c), ngten=ws_ngten(:,c), &
             qbten=ws_qbten(:,c), ilamg=ws_ilamg(:,c), mvd_g=ws_mvd_g(:,c), dt=dt, odt=odt)
           call graupel_fallspeed(nz, rhof=ws_rhof(:,c), rho=ws_rho(:,c), visco=ws_visco(:,c), &
-            l_qg=ws_l_qg(:,c), rg=ws_rg(:,c), rb=ws_rb(:,c), qb1d=qb1d, idx=ws_idx_bg(:,c), ilamg=ws_ilamg(:,c), dz1d=dz1d, &
-            vt=ws_vtrg(:,c), vtn=ws_vtng(:,c), dt=dt)
+            l_qg=ws_l_qg(:,c), rg=ws_rg(:,c), rb=ws_rb(:,c), has_qb=present(qb1d), idx=ws_idx_bg(:,c), ilamg=ws_ilamg(:,c), &
+            dz1d=dz1d, vt=ws_vtrg(:,c), vtn=ws_vtng(:,c), substeps_sedi=substeps_discard, &
+            ktop_sedi=ktop_discard, dt=dt)
         enddo 
       else
         do n = 1, substeps_sedi
@@ -2903,8 +2904,8 @@ module module_mp_tempo_main
     real(wp), dimension(nz+2), intent(inout) :: za
     real(wp), dimension(nz), intent(inout) :: rr_save
     real(wp), intent(out), optional :: precip
-    integer :: k, kk, kb, kt, m
-    logical :: limit_wi
+    integer :: k, kk, kb, kt, m, kb0, kt0, klim
+    logical :: limit_wi, upward
 
     ! (GPU: the levels' independent loops vector; the CFL limiter (it reads the level
     ! above's limited wi) and the precipitation loop sequential. Each level of the remapping
@@ -2953,25 +2954,34 @@ module module_mp_tempo_main
     ! the level above's wi: if no level exceeds con1 with the unchanged wi, the pass changes
     ! nothing, so it runs only when one does
     limit_wi = .false.
-    !$acc loop vector private(decfl) reduction(.or.:limit_wi)
+    klim = 0
+    !$acc loop vector private(decfl) reduction(.or.:limit_wi) reduction(max:klim)
     do k = nz, 1, -1
       decfl = (wi(k+1)-wi(k))*dt*(1._wp/real(steps, kind=wp))/dz1d(k)
-      if(decfl > con1) limit_wi = .true.
+      if(decfl > con1) then
+        limit_wi = .true.
+        klim = max(klim, k)
+      endif
     enddo
+    ! The pass is a true recurrence (a limited level's new wi usually limits the level below
+    ! too, down the column: parallel passes to a fixed point needed as many passes as levels,
+    ! 5x slower, c36n). Above the highest level that exceeds con1 with the unchanged wi
+    ! (klim) nothing changes, so the sequential pass starts there.
     if (limit_wi) then
       !$acc loop seq
-      do k = nz, 1, -1
+      do k = klim, 1, -1
         decfl = (wi(k+1)-wi(k))*dt*(1._wp/real(steps, kind=wp))/dz1d(k)
         if(decfl > con1) then
           wi(k) = wi(k+1) - con1*dz1d(k)*odt*real(steps, kind=wp)
         endif
       enddo
     endif
-
     ! compute arrival point
-    !$acc loop vector
+    upward = .false.
+    !$acc loop vector reduction(.or.:upward)
     do k = 1, nz+1
       za(k) = zi(k) - wi(k)*dt*(1._wp/real(steps, kind=wp))
+      if (za(k) > zi(k)) upward = .true.
     enddo
     za(nz+2) = zi(nz+1)
     !$acc loop vector
@@ -3011,14 +3021,25 @@ module module_mp_tempo_main
     ! interpolation to regular point
     ! the original loop exits at the first level with zi(k) >= za(nz+1); zi increases, so
     ! that is every level from there up: those levels are skipped
+    ! Search starts: with no upward arrival (za(j) <= zi(j) for every j), za(kk+1) <=
+    ! zi(kk+1) < zi(k) for kk <= k-2 and za(kk) <= zi(kk) < zi(k+1) for kk <= k, so the
+    ! searches below can start at k-1 (kb) and k+1 (kt) and find the same layers;
+    ! otherwise they start at 1, as the original
     !$acc loop vector private(kb, kt, kk, m, tl, th, tl2, th2, qqd, qqh, qql, dql, dqh, &
-    !$acc   zsum, qsum, orho)
+    !$acc   zsum, qsum, orho, kb0, kt0)
     do k = 1, nz
       if(zi(k) < za(nz+1)) then
+        if (upward) then
+          kb0 = 1
+          kt0 = 1
+        else
+          kb0 = max(1, k-1)
+          kt0 = k+1
+        endif
         ! find kb and kt
         kb = 1
         !$acc loop seq
-        find_kb : do kk = 1, nz
+        find_kb : do kk = kb0, nz
           if(zi(k) <= za(kk+1)) then
             kb = kk
             exit find_kb
@@ -3026,7 +3047,7 @@ module module_mp_tempo_main
         enddo find_kb
         kt = 1
         !$acc loop seq
-        find_kt : do kk = 1, nz+2
+        find_kt : do kk = kt0, nz+2
           if(zi(k+1) <= za(kk)) then
             kt = kk
             exit find_kt
@@ -3140,31 +3161,35 @@ module module_mp_tempo_main
   end subroutine rain_fallspeed
 
 
-  subroutine graupel_fallspeed(nz, rhof, rho, visco, l_qg, rg, rb, qb1d, idx, ilamg, &
+  subroutine graupel_fallspeed(nz, rhof, rho, visco, l_qg, rg, rb, has_qb, idx, ilamg, &
       dz1d, vt, vtn, substeps_sedi, ktop_sedi, dt)
-    !$acc routine seq
+    !$acc routine vector
     !! calculates mass and number weighted fall speeds for graupel
-    !! and optionally the substepping required and the top k-level of sedimentation
+    !! and the substepping required and the top k-level of sedimentation
+    !! (GPU: the levels' fall speeds vector, the fill-down of levels without graupel
+    !! sequential, substeps and top level as max reductions -- as rain_fallspeed. Was a
+    !! routine seq: its powers ran on one lane, 9 % of the sedimentation kernel, c36n)
     use module_mp_tempo_params, only : nrhg, rho_g, av_g_old, bv_g_old, &
       cgg, t0, mu_g, ogg2, ogg3, a_coeff, b_coeff, meters3_to_liters, earth_gravity
     integer, intent(in) :: nz !! number of vertical levels (explicit-shape dummies: no descriptors)
 
     real(wp), intent(in) :: dt    
     real(wp), dimension(nz), intent(in) :: rhof, rho, visco, dz1d, rg, rb
-    real(wp), dimension(nz), intent(in), optional :: qb1d
+    !! hail-aware (the caller's qb1d present): graupel density from rg and rb
+    logical, intent(in) :: has_qb
     real(dp), dimension(nz), intent(in) :: ilamg
     logical, dimension(nz), intent(in) :: l_qg
     integer, dimension(nz), intent(in) :: idx
     real(wp), dimension(nz+1), intent(inout) :: vt, vtn
-    integer, intent(out), optional :: substeps_sedi, ktop_sedi
+    ! not optional: an absent optional argument to a routine vector traps on the device
+    integer, intent(out) :: substeps_sedi, ktop_sedi
     real(wp) :: dz_by_vt, dens_g, afall, bfall
-    integer :: k
+    integer :: k, ktop, nsub
 
-    if (present(ktop_sedi)) ktop_sedi = 1
-    if (present(substeps_sedi)) substeps_sedi = 1
+    !$acc loop vector private(dens_g, afall, bfall)
     do k = nz, 1, -1
       if (rg(k) > r1) then
-        if (present(qb1d)) then
+        if (has_qb) then
           dens_g = max(rho_g(1), min(meters3_to_liters*rg(k)/rb(k), rho_g(nrhg)))
           afall = a_coeff*((4._wp*dens_g*earth_gravity)/(3._wp*rho(k)))**b_coeff
           afall = afall * visco(k)**(1._wp-2._wp*b_coeff)
@@ -3175,27 +3200,33 @@ module module_mp_tempo_main
         endif
         vt(k) = rhof(k)*afall*cgg(6,idx(k))*ogg3 * ilamg(k)**bfall
         ! idea: if (temp(k) > t0) vt(k) = max(vt(k), vtrr(k))
-
         if (mu_g == 0) then
           vtn(k) = rhof(k)*afall*cgg(7,idx(k))/cgg(12,idx(k)) * ilamg(k)**bfall
         else
           vtn(k) = rhof(k)*afall*cgg(8,idx(k))*ogg2 * ilamg(k)**bfall
         endif
-      else
+      endif
+    enddo
+    !$acc loop seq
+    do k = nz, 1, -1
+      if (.not. (rg(k) > r1)) then
         vt(k) = vt(k+1)
         vtn(k) = vtn(k+1)
       endif
+    enddo
+    ktop = 1
+    nsub = 1
+    !$acc loop vector private(dz_by_vt) reduction(max:ktop, nsub)
+    do k = nz, 1, -1
       if (vt(k) > 1.e-3_wp) then
-        if (present(ktop_sedi)) ktop_sedi = max(ktop_sedi, k)
+        ktop = max(ktop, k)
         dz_by_vt = dz1d(k) / vt(k)
-        if (present(substeps_sedi)) then
-          substeps_sedi = max(substeps_sedi, int(dt/dz_by_vt + 1._wp))
-        endif 
+        nsub = max(nsub, int(dt/dz_by_vt + 1._wp))
       endif
     enddo
-    if (present(ktop_sedi)) then
-      if (ktop_sedi == nz) ktop_sedi = nz-1 
-    endif 
+    ktop_sedi = ktop
+    substeps_sedi = nsub
+    if (ktop_sedi == nz) ktop_sedi = nz-1
   end subroutine graupel_fallspeed
 
 
