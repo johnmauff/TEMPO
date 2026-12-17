@@ -142,6 +142,9 @@ module module_mp_tempo_main
   public :: tempo_main, ty_tempo_main_diags ! v3.1.2 interface, kept for external callers
   ! internal: the column code with work arrays passed in (device driver, host wrappers)
   public :: tempo_main_host, tempo_main_column, ty_tempo_column_diags, n_tend
+  public :: tempo_main_setup, tempo_main_rain_processes, tempo_main_ice_processes, &
+    tempo_main_riming_melting, tempo_main_apply_tendencies, tempo_main_saturation_adjustment, &
+    tempo_main_sedimentation, tempo_main_finalize
 
   !! needed for effective radius calculations when using FV3 since advection
   !! happens between the effective radius calcuation and call to radiation
@@ -463,8 +466,13 @@ module module_mp_tempo_main
     kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
     rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
     max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
-    !$acc routine vector
-    !! tempo_main's body for one column; its work arrays are column c of the module workspace
+    !! tempo_main's body for one column, as stages run in sequence: the host path. Stages:
+    !! tempo_main_setup (ends at the early return), tempo_main_rain_processes,
+    !! tempo_main_ice_processes, tempo_main_riming_melting, tempo_main_apply_tendencies,
+    !! tempo_main_saturation_adjustment, tempo_main_sedimentation, tempo_main_finalize. The GPU
+    !! driver (tempo_run_device) runs each stage as its own kernel over all columns, so each
+    !! kernel's code fits the instruction cache.
+    !! The work arrays are column c of the module workspace
     !! (module_mp_tempo_workspace; values on entry not used, like the automatic arrays they
     !! replace). Not automatic arrays: nvfortran allocates those of a device routine from
     !! the device heap on every call (~98% of the GPU kernel's instructions when tempo_main
@@ -472,6 +480,168 @@ module module_mp_tempo_main
     !! (the caller's argument block plus their copies here), which sets each rank's GPU
     !! stack reservation.
 
+    type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
+    logical, intent(out) :: has_micro !! whether the column did microphysics (no early return)
+
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    integer, intent(in) :: kts, kte, ii, jj
+    real(wp), intent(in) :: dt
+    logical, intent(in), optional :: is_first_step
+    real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+    real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qv1d !! 1D water vapor mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qc1d !! 1D cloud water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qr1d !! 1D rain water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qi1d !! 1D cloud ice mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qs1d !! 1D snow mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qg1d !! 1D graupel mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: ni1d !! 1D cloud ice number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nifa1d !! 1D ice-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: qb1d !! 1D graupel volume mixing ratio \([m^{-3}\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: ng1d !! 1D graupel number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: dz1d !! 1D vertical grid spacing \([m]\)
+    integer, intent(in), optional :: land1d !! grid-point land type
+
+    ! additional optional arrays
+    real(wp), dimension(kts:kte), intent(inout), optional :: qcfrac1d !! cloud fraction
+    real(wp), dimension(kts:kte), intent(inout), optional :: qifrac1d !! cloud ice fraction
+    real(wp), dimension(kts:kte), intent(in), optional :: qc_bl1d !! cloud water mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcfrac_bl1d !! cloud fraction from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_bl1d !! potential temperature tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qvten_bl1d !! water vapor mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcten_bl1d !! cloud water mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qiten_bl1d !! cloud ice mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_lwrad1d !! theta tendency from longwave radiation
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_swrad1d !! theta tendency from shortwave radiation
+    ! optional column arrays: explicit shape (kts:kte), passed as addresses (no descriptors)
+    real(wp), intent(in) :: nc_single_moment !! tempo_cfgs%get_nc_val(nt_c_l, nt_c_o), computed by the caller
+    ! column diagnostics, set when present and their configuration flag is on; left unchanged
+    ! when the column has no microphysics (early return)
+    real(wp), dimension(kts:kte), intent(inout), optional :: rain_med_vol_diam1d, graupel_med_vol_diam1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
+
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
+
+    call tempo_main_setup(c=c, tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, &
+      qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, &
+      nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+      land1d=land1d, qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, &
+      qcfrac_bl1d=qcfrac_bl1d, thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, &
+      qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, thten_lwrad1d=thten_lwrad1d, &
+      thten_swrad1d=thten_swrad1d, kts=kts, kte=kte, dt=dt, ii=ii, jj=jj, &
+      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+      rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+      refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+      max_hail_diameter1d=max_hail_diameter1d, &
+      cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=has_micro)
+    if (.not. has_micro) return
+    call tempo_main_rain_processes(c=c, tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, &
+      qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, &
+      nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+      land1d=land1d, qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, &
+      qcfrac_bl1d=qcfrac_bl1d, thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, &
+      qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, thten_lwrad1d=thten_lwrad1d, &
+      thten_swrad1d=thten_swrad1d, kts=kts, kte=kte, dt=dt, ii=ii, jj=jj, &
+      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+      rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+      refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+      max_hail_diameter1d=max_hail_diameter1d, &
+      cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=has_micro)
+    call tempo_main_ice_processes(c=c, tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, &
+      qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, &
+      nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+      land1d=land1d, qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, &
+      qcfrac_bl1d=qcfrac_bl1d, thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, &
+      qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, thten_lwrad1d=thten_lwrad1d, &
+      thten_swrad1d=thten_swrad1d, kts=kts, kte=kte, dt=dt, ii=ii, jj=jj, &
+      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+      rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+      refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+      max_hail_diameter1d=max_hail_diameter1d, &
+      cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=has_micro)
+    call tempo_main_riming_melting(c=c, tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, &
+      qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, &
+      nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+      land1d=land1d, qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, &
+      qcfrac_bl1d=qcfrac_bl1d, thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, &
+      qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, thten_lwrad1d=thten_lwrad1d, &
+      thten_swrad1d=thten_swrad1d, kts=kts, kte=kte, dt=dt, ii=ii, jj=jj, &
+      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+      rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+      refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+      max_hail_diameter1d=max_hail_diameter1d, &
+      cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=has_micro)
+    call tempo_main_apply_tendencies(c=c, tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, &
+      qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, &
+      nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+      land1d=land1d, qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, &
+      qcfrac_bl1d=qcfrac_bl1d, thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, &
+      qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, thten_lwrad1d=thten_lwrad1d, &
+      thten_swrad1d=thten_swrad1d, kts=kts, kte=kte, dt=dt, ii=ii, jj=jj, &
+      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+      rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+      refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+      max_hail_diameter1d=max_hail_diameter1d, &
+      cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=has_micro)
+    call tempo_main_saturation_adjustment(c=c, tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, &
+      qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, &
+      nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+      land1d=land1d, qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, &
+      qcfrac_bl1d=qcfrac_bl1d, thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, &
+      qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, thten_lwrad1d=thten_lwrad1d, &
+      thten_swrad1d=thten_swrad1d, kts=kts, kte=kte, dt=dt, ii=ii, jj=jj, &
+      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+      rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+      refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+      max_hail_diameter1d=max_hail_diameter1d, &
+      cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=has_micro)
+    call tempo_main_sedimentation(c=c, tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, &
+      qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, &
+      nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+      land1d=land1d, qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, &
+      qcfrac_bl1d=qcfrac_bl1d, thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, &
+      qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, thten_lwrad1d=thten_lwrad1d, &
+      thten_swrad1d=thten_swrad1d, kts=kts, kte=kte, dt=dt, ii=ii, jj=jj, &
+      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+      rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+      refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+      max_hail_diameter1d=max_hail_diameter1d, &
+      cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=has_micro)
+    call tempo_main_finalize(c=c, tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=qv1d, &
+      qc1d=qc1d, qi1d=qi1d, qr1d=qr1d, qs1d=qs1d, qg1d=qg1d, qb1d=qb1d, ni1d=ni1d, nr1d=nr1d, &
+      nc1d=nc1d, ng1d=ng1d, nwfa1d=nwfa1d, nifa1d=nifa1d, t1d=t1d, p1d=p1d, w1d=w1d, dz1d=dz1d, &
+      land1d=land1d, qcfrac1d=qcfrac1d, qifrac1d=qifrac1d, qc_bl1d=qc_bl1d, &
+      qcfrac_bl1d=qcfrac_bl1d, thten_bl1d=thten_bl1d, qvten_bl1d=qvten_bl1d, &
+      qcten_bl1d=qcten_bl1d, qiten_bl1d=qiten_bl1d, thten_lwrad1d=thten_lwrad1d, &
+      thten_swrad1d=thten_swrad1d, kts=kts, kte=kte, dt=dt, ii=ii, jj=jj, &
+      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
+      rain_med_vol_diam1d=rain_med_vol_diam1d, graupel_med_vol_diam1d=graupel_med_vol_diam1d, &
+      refl10cm1d=refl10cm1d, re_cloud1d=re_cloud1d, re_ice1d=re_ice1d, re_snow1d=re_snow1d, &
+      max_hail_diameter1d=max_hail_diameter1d, &
+      cloud_number_mixing_ratio1d=cloud_number_mixing_ratio1d, has_micro=has_micro)
+  end subroutine tempo_main_column
+
+  subroutine tempo_main_setup(c, &
+    tempo_cfgs, is_first_step, &
+    qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
+    nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
+    qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+    thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+    thten_lwrad1d, thten_swrad1d, &
+    kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
+    rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
+    max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
+    !$acc routine vector
+    !! tempo_main_column's first stage: initialization, check-and-update of every species,
+    !! snow moments, cloud number, thermodynamics, and the early return (has_micro false: no
+    !! condensate and no supersaturation); zeroes the process rates.
+    !! Same arguments as tempo_main_column; the state between stages is the column workspace
+    !! (column c) and tempo_main_diags.
     type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
     logical, intent(out) :: has_micro !! whether the column did microphysics (no early return)
 
@@ -538,6 +708,8 @@ module module_mp_tempo_main
     real(wp) :: tempc, tc0, odt
     logical :: do_micro, supersaturated, local_first_step
     integer :: k, nz, m
+
+
 
     ! --------------------------------------------------------------------------------------------
     has_micro = .false.
@@ -751,6 +923,94 @@ module module_mp_tempo_main
       enddo
     enddo
 
+  end subroutine tempo_main_setup
+
+  subroutine tempo_main_rain_processes(c, &
+    tempo_cfgs, is_first_step, &
+    qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
+    nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
+    qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+    thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+    thten_lwrad1d, thten_swrad1d, &
+    kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
+    rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
+    max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
+    !$acc routine vector
+    !! tempo_main_column stage: warm rain (cloud-rain) and rain-snow / rain-graupel
+    !! collection process rates (columns with has_micro only).
+    !! Same arguments as tempo_main_column; the state between stages is the column workspace
+    !! (column c) and tempo_main_diags.
+    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
+    logical, intent(in) :: has_micro !! whether the column did microphysics (no early return)
+
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    integer, intent(in) :: kts, kte, ii, jj
+    real(wp), intent(in) :: dt
+    logical, intent(in), optional :: is_first_step
+    real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+    real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qv1d !! 1D water vapor mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qc1d !! 1D cloud water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qr1d !! 1D rain water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qi1d !! 1D cloud ice mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qs1d !! 1D snow mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qg1d !! 1D graupel mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: ni1d !! 1D cloud ice number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nifa1d !! 1D ice-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: qb1d !! 1D graupel volume mixing ratio \([m^{-3}\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: ng1d !! 1D graupel number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: dz1d !! 1D vertical grid spacing \([m]\)
+    integer, intent(in), optional :: land1d !! grid-point land type
+
+    ! additional optional arrays
+    real(wp), dimension(kts:kte), intent(inout), optional :: qcfrac1d !! cloud fraction
+    real(wp), dimension(kts:kte), intent(inout), optional :: qifrac1d !! cloud ice fraction
+    real(wp), dimension(kts:kte), intent(in), optional :: qc_bl1d !! cloud water mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcfrac_bl1d !! cloud fraction from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_bl1d !! potential temperature tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qvten_bl1d !! water vapor mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcten_bl1d !! cloud water mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qiten_bl1d !! cloud ice mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_lwrad1d !! theta tendency from longwave radiation
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_swrad1d !! theta tendency from shortwave radiation
+    ! optional column arrays: explicit shape (kts:kte), passed as addresses (no descriptors)
+    real(wp), intent(in) :: nc_single_moment !! tempo_cfgs%get_nc_val(nt_c_l, nt_c_o), computed by the caller
+    ! column diagnostics, set when present and their configuration flag is on; left unchanged
+    ! when the column has no microphysics (early return)
+    real(wp), dimension(kts:kte), intent(inout), optional :: rain_med_vol_diam1d, graupel_med_vol_diam1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
+
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
+    ! xncx, xngx, xqbx: copies of nc1d, ng1d, qb1d, passed only when those are present.
+    ! ncsave: single-moment cloud number, read by callees only when nc1d (or nwfa1d) is
+    ! absent; it holds nt_c_l when nc1d is present (what callees use when it is absent).
+    ! xnwfax, xnifax: copies of nwfa1d, nifa1d for aerosol_check_and_update. The routine vector
+    ! check routines take presence flags and always-present arrays (xncx, xngx, xqbx too): an
+    ! absent optional argument to a routine vector traps on the device (nvfortran).
+    logical :: has_hail !! present(ng1d) .and. present(qb1d)
+    integer :: substeps_sedi, ktop_sedi, n !! sedimentation substepping variables
+    real(wp) :: semi_sedi_factor !! semi-lagrangian sedimentation factor
+    ! receives sedimentation's surface flux for species whose precipitation is not
+    ! kept: an absent optional argument to a routine vector traps on the device (nvfortran)
+    real(wp) :: precip_discard
+    ! receive rain_fallspeed's substeps and top level where they are not used (same reason)
+    integer :: substeps_discard, ktop_discard
+  
+    
+    ! local variables
+    real(wp) :: tempc, tc0, odt
+    logical :: do_micro, supersaturated, local_first_step
+    integer :: k, nz, m
+
+    odt = 1._wp / dt
+    nz = size(qv1d)
+    has_hail = present(ng1d) .and. present(qb1d)
+
     ! main microphysical processes ---------------------------------------------------------------
     if (.not. tempo_cfgs%turn_off_micro_flag) then
       call warm_rain(nz, ws_rhof(:,c), ws_l_qc(:,c), ws_rc(:,c), ws_nc(:,c), ws_ilamc(:,c), ws_mvd_c(:,c), &
@@ -760,6 +1020,94 @@ module module_mp_tempo_main
       call rain_snow_rain_graupel(nz, ws_temp(:,c), ws_l_qr(:,c), ws_rr(:,c), ws_nr(:,c), ws_ilamr(:,c), ws_l_qs(:,c), ws_rs(:,c), &
         ws_l_qg(:,c), ws_rg(:,c), ws_ng(:,c), ws_ilamg(:,c), ws_idx_bg(:,c), ws_tend(:,:,c), odt)
     endif 
+  end subroutine tempo_main_rain_processes
+
+  subroutine tempo_main_ice_processes(c, &
+    tempo_cfgs, is_first_step, &
+    qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
+    nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
+    qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+    thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+    thten_lwrad1d, thten_swrad1d, &
+    kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
+    rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
+    max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
+    !$acc routine vector
+    !! tempo_main_column stage: ice nucleation and the ice / snow / graupel deposition,
+    !! aggregation and conversion process rates (columns with has_micro only).
+    !! Same arguments as tempo_main_column; the state between stages is the column workspace
+    !! (column c) and tempo_main_diags.
+    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
+    logical, intent(in) :: has_micro !! whether the column did microphysics (no early return)
+
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    integer, intent(in) :: kts, kte, ii, jj
+    real(wp), intent(in) :: dt
+    logical, intent(in), optional :: is_first_step
+    real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+    real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qv1d !! 1D water vapor mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qc1d !! 1D cloud water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qr1d !! 1D rain water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qi1d !! 1D cloud ice mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qs1d !! 1D snow mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qg1d !! 1D graupel mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: ni1d !! 1D cloud ice number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nifa1d !! 1D ice-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: qb1d !! 1D graupel volume mixing ratio \([m^{-3}\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: ng1d !! 1D graupel number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: dz1d !! 1D vertical grid spacing \([m]\)
+    integer, intent(in), optional :: land1d !! grid-point land type
+
+    ! additional optional arrays
+    real(wp), dimension(kts:kte), intent(inout), optional :: qcfrac1d !! cloud fraction
+    real(wp), dimension(kts:kte), intent(inout), optional :: qifrac1d !! cloud ice fraction
+    real(wp), dimension(kts:kte), intent(in), optional :: qc_bl1d !! cloud water mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcfrac_bl1d !! cloud fraction from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_bl1d !! potential temperature tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qvten_bl1d !! water vapor mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcten_bl1d !! cloud water mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qiten_bl1d !! cloud ice mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_lwrad1d !! theta tendency from longwave radiation
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_swrad1d !! theta tendency from shortwave radiation
+    ! optional column arrays: explicit shape (kts:kte), passed as addresses (no descriptors)
+    real(wp), intent(in) :: nc_single_moment !! tempo_cfgs%get_nc_val(nt_c_l, nt_c_o), computed by the caller
+    ! column diagnostics, set when present and their configuration flag is on; left unchanged
+    ! when the column has no microphysics (early return)
+    real(wp), dimension(kts:kte), intent(inout), optional :: rain_med_vol_diam1d, graupel_med_vol_diam1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
+
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
+    ! xncx, xngx, xqbx: copies of nc1d, ng1d, qb1d, passed only when those are present.
+    ! ncsave: single-moment cloud number, read by callees only when nc1d (or nwfa1d) is
+    ! absent; it holds nt_c_l when nc1d is present (what callees use when it is absent).
+    ! xnwfax, xnifax: copies of nwfa1d, nifa1d for aerosol_check_and_update. The routine vector
+    ! check routines take presence flags and always-present arrays (xncx, xngx, xqbx too): an
+    ! absent optional argument to a routine vector traps on the device (nvfortran).
+    logical :: has_hail !! present(ng1d) .and. present(qb1d)
+    integer :: substeps_sedi, ktop_sedi, n !! sedimentation substepping variables
+    real(wp) :: semi_sedi_factor !! semi-lagrangian sedimentation factor
+    ! receives sedimentation's surface flux for species whose precipitation is not
+    ! kept: an absent optional argument to a routine vector traps on the device (nvfortran)
+    real(wp) :: precip_discard
+    ! receive rain_fallspeed's substeps and top level where they are not used (same reason)
+    integer :: substeps_discard, ktop_discard
+  
+    
+    ! local variables
+    real(wp) :: tempc, tc0, odt
+    logical :: do_micro, supersaturated, local_first_step
+    integer :: k, nz, m
+
+    odt = 1._wp / dt
+    nz = size(qv1d)
+    has_hail = present(ng1d) .and. present(qb1d)
+
     if (.not. tempo_cfgs%turn_off_micro_flag) then
       call ice_nucleation(nz, ws_temp(:,c), ws_rho(:,c), w1d, ws_qv(:,c), ws_qvsi(:,c), ws_ssati(:,c), ws_ssatw(:,c), &
         present(nwfa1d), present(nifa1d), ws_nwfa(:,c), ws_nifa(:,c), ws_ni(:,c), ws_smo0(:,c), ws_rc(:,c), ws_nc(:,c), &
@@ -774,6 +1122,94 @@ module module_mp_tempo_main
         ws_ilamr(:,c), ws_mvd_r(:,c), ws_l_qg(:,c), ws_rg(:,c), ws_ng(:,c), ws_ilamg(:,c), ws_idx_bg(:,c), &
             ws_tend(:,:,c), odt, ws_t1_subl(:,c))
     endif
+  end subroutine tempo_main_ice_processes
+
+  subroutine tempo_main_riming_melting(c, &
+    tempo_cfgs, is_first_step, &
+    qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
+    nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
+    qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+    thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+    thten_lwrad1d, thten_swrad1d, &
+    kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
+    rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
+    max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
+    !$acc routine vector
+    !! tempo_main_column stage: riming, melting and aerosol scavenging process rates
+    !! (columns with has_micro only).
+    !! Same arguments as tempo_main_column; the state between stages is the column workspace
+    !! (column c) and tempo_main_diags.
+    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
+    logical, intent(in) :: has_micro !! whether the column did microphysics (no early return)
+
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    integer, intent(in) :: kts, kte, ii, jj
+    real(wp), intent(in) :: dt
+    logical, intent(in), optional :: is_first_step
+    real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+    real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qv1d !! 1D water vapor mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qc1d !! 1D cloud water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qr1d !! 1D rain water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qi1d !! 1D cloud ice mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qs1d !! 1D snow mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qg1d !! 1D graupel mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: ni1d !! 1D cloud ice number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nifa1d !! 1D ice-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: qb1d !! 1D graupel volume mixing ratio \([m^{-3}\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: ng1d !! 1D graupel number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: dz1d !! 1D vertical grid spacing \([m]\)
+    integer, intent(in), optional :: land1d !! grid-point land type
+
+    ! additional optional arrays
+    real(wp), dimension(kts:kte), intent(inout), optional :: qcfrac1d !! cloud fraction
+    real(wp), dimension(kts:kte), intent(inout), optional :: qifrac1d !! cloud ice fraction
+    real(wp), dimension(kts:kte), intent(in), optional :: qc_bl1d !! cloud water mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcfrac_bl1d !! cloud fraction from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_bl1d !! potential temperature tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qvten_bl1d !! water vapor mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcten_bl1d !! cloud water mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qiten_bl1d !! cloud ice mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_lwrad1d !! theta tendency from longwave radiation
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_swrad1d !! theta tendency from shortwave radiation
+    ! optional column arrays: explicit shape (kts:kte), passed as addresses (no descriptors)
+    real(wp), intent(in) :: nc_single_moment !! tempo_cfgs%get_nc_val(nt_c_l, nt_c_o), computed by the caller
+    ! column diagnostics, set when present and their configuration flag is on; left unchanged
+    ! when the column has no microphysics (early return)
+    real(wp), dimension(kts:kte), intent(inout), optional :: rain_med_vol_diam1d, graupel_med_vol_diam1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
+
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
+    ! xncx, xngx, xqbx: copies of nc1d, ng1d, qb1d, passed only when those are present.
+    ! ncsave: single-moment cloud number, read by callees only when nc1d (or nwfa1d) is
+    ! absent; it holds nt_c_l when nc1d is present (what callees use when it is absent).
+    ! xnwfax, xnifax: copies of nwfa1d, nifa1d for aerosol_check_and_update. The routine vector
+    ! check routines take presence flags and always-present arrays (xncx, xngx, xqbx too): an
+    ! absent optional argument to a routine vector traps on the device (nvfortran).
+    logical :: has_hail !! present(ng1d) .and. present(qb1d)
+    integer :: substeps_sedi, ktop_sedi, n !! sedimentation substepping variables
+    real(wp) :: semi_sedi_factor !! semi-lagrangian sedimentation factor
+    ! receives sedimentation's surface flux for species whose precipitation is not
+    ! kept: an absent optional argument to a routine vector traps on the device (nvfortran)
+    real(wp) :: precip_discard
+    ! receive rain_fallspeed's substeps and top level where they are not used (same reason)
+    integer :: substeps_discard, ktop_discard
+  
+    
+    ! local variables
+    real(wp) :: tempc, tc0, odt
+    logical :: do_micro, supersaturated, local_first_step
+    integer :: k, nz, m
+
+    odt = 1._wp / dt
+    nz = size(qv1d)
+    has_hail = present(ng1d) .and. present(qb1d)
+
     if (.not. tempo_cfgs%turn_off_micro_flag) then
       call riming(nz, ws_temp(:,c), ws_rhof(:,c), ws_visco(:,c), ws_l_qc(:,c), ws_rc(:,c), ws_nc(:,c), ws_ilamc(:,c), &
           ws_mvd_c(:,c), ws_l_qs(:,c), ws_rs(:,c), &
@@ -794,6 +1230,94 @@ module module_mp_tempo_main
               ws_ng(:,c), ws_ilamg(:,c), ws_idx_bg(:,c), ws_tend(:,:,c), odt)
       endif
     endif 
+
+  end subroutine tempo_main_riming_melting
+
+  subroutine tempo_main_apply_tendencies(c, &
+    tempo_cfgs, is_first_step, &
+    qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
+    nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
+    qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+    thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+    thten_lwrad1d, thten_swrad1d, &
+    kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
+    rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
+    max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
+    !$acc routine vector
+    !! tempo_main_column stage: over-depletion limits, tendency sums, the state update and
+    !! check-and-update after it, thermodynamics (columns with has_micro only).
+    !! Same arguments as tempo_main_column; the state between stages is the column workspace
+    !! (column c) and tempo_main_diags.
+    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
+    logical, intent(in) :: has_micro !! whether the column did microphysics (no early return)
+
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    integer, intent(in) :: kts, kte, ii, jj
+    real(wp), intent(in) :: dt
+    logical, intent(in), optional :: is_first_step
+    real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+    real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qv1d !! 1D water vapor mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qc1d !! 1D cloud water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qr1d !! 1D rain water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qi1d !! 1D cloud ice mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qs1d !! 1D snow mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qg1d !! 1D graupel mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: ni1d !! 1D cloud ice number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nifa1d !! 1D ice-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: qb1d !! 1D graupel volume mixing ratio \([m^{-3}\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: ng1d !! 1D graupel number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: dz1d !! 1D vertical grid spacing \([m]\)
+    integer, intent(in), optional :: land1d !! grid-point land type
+
+    ! additional optional arrays
+    real(wp), dimension(kts:kte), intent(inout), optional :: qcfrac1d !! cloud fraction
+    real(wp), dimension(kts:kte), intent(inout), optional :: qifrac1d !! cloud ice fraction
+    real(wp), dimension(kts:kte), intent(in), optional :: qc_bl1d !! cloud water mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcfrac_bl1d !! cloud fraction from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_bl1d !! potential temperature tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qvten_bl1d !! water vapor mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcten_bl1d !! cloud water mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qiten_bl1d !! cloud ice mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_lwrad1d !! theta tendency from longwave radiation
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_swrad1d !! theta tendency from shortwave radiation
+    ! optional column arrays: explicit shape (kts:kte), passed as addresses (no descriptors)
+    real(wp), intent(in) :: nc_single_moment !! tempo_cfgs%get_nc_val(nt_c_l, nt_c_o), computed by the caller
+    ! column diagnostics, set when present and their configuration flag is on; left unchanged
+    ! when the column has no microphysics (early return)
+    real(wp), dimension(kts:kte), intent(inout), optional :: rain_med_vol_diam1d, graupel_med_vol_diam1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
+
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
+    ! xncx, xngx, xqbx: copies of nc1d, ng1d, qb1d, passed only when those are present.
+    ! ncsave: single-moment cloud number, read by callees only when nc1d (or nwfa1d) is
+    ! absent; it holds nt_c_l when nc1d is present (what callees use when it is absent).
+    ! xnwfax, xnifax: copies of nwfa1d, nifa1d for aerosol_check_and_update. The routine vector
+    ! check routines take presence flags and always-present arrays (xncx, xngx, xqbx too): an
+    ! absent optional argument to a routine vector traps on the device (nvfortran).
+    logical :: has_hail !! present(ng1d) .and. present(qb1d)
+    integer :: substeps_sedi, ktop_sedi, n !! sedimentation substepping variables
+    real(wp) :: semi_sedi_factor !! semi-lagrangian sedimentation factor
+    ! receives sedimentation's surface flux for species whose precipitation is not
+    ! kept: an absent optional argument to a routine vector traps on the device (nvfortran)
+    real(wp) :: precip_discard
+    ! receive rain_fallspeed's substeps and top level where they are not used (same reason)
+    integer :: substeps_discard, ktop_discard
+  
+    
+    ! local variables
+    real(wp) :: tempc, tc0, odt
+    logical :: do_micro, supersaturated, local_first_step
+    integer :: k, nz, m
+
+    odt = 1._wp / dt
+    nz = size(qv1d)
+    has_hail = present(ng1d) .and. present(qb1d)
 
     ! check and sum tendencies -------------------------------------------------------------------
     call check_over_depletion(nz, ws_rho(:,c), ws_temp(:,c), ws_qvsi(:,c), ws_qv(:,c), ws_l_qc(:,c), ws_rc(:,c), &
@@ -881,6 +1405,94 @@ module module_mp_tempo_main
           ws_ocp(:,c), ws_lvap(:,c), ws_tcond(:,c), ws_lvt2(:,c), &
       supersaturated)
 
+  end subroutine tempo_main_apply_tendencies
+
+  subroutine tempo_main_saturation_adjustment(c, &
+    tempo_cfgs, is_first_step, &
+    qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
+    nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
+    qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+    thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+    thten_lwrad1d, thten_swrad1d, &
+    kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
+    rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
+    max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
+    !$acc routine vector
+    !! tempo_main_column stage: cloud condensation and rain evaporation, each with its
+    !! check-and-update and thermodynamics (columns with has_micro only).
+    !! Same arguments as tempo_main_column; the state between stages is the column workspace
+    !! (column c) and tempo_main_diags.
+    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
+    logical, intent(in) :: has_micro !! whether the column did microphysics (no early return)
+
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    integer, intent(in) :: kts, kte, ii, jj
+    real(wp), intent(in) :: dt
+    logical, intent(in), optional :: is_first_step
+    real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+    real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qv1d !! 1D water vapor mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qc1d !! 1D cloud water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qr1d !! 1D rain water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qi1d !! 1D cloud ice mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qs1d !! 1D snow mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qg1d !! 1D graupel mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: ni1d !! 1D cloud ice number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nifa1d !! 1D ice-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: qb1d !! 1D graupel volume mixing ratio \([m^{-3}\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: ng1d !! 1D graupel number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: dz1d !! 1D vertical grid spacing \([m]\)
+    integer, intent(in), optional :: land1d !! grid-point land type
+
+    ! additional optional arrays
+    real(wp), dimension(kts:kte), intent(inout), optional :: qcfrac1d !! cloud fraction
+    real(wp), dimension(kts:kte), intent(inout), optional :: qifrac1d !! cloud ice fraction
+    real(wp), dimension(kts:kte), intent(in), optional :: qc_bl1d !! cloud water mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcfrac_bl1d !! cloud fraction from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_bl1d !! potential temperature tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qvten_bl1d !! water vapor mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcten_bl1d !! cloud water mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qiten_bl1d !! cloud ice mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_lwrad1d !! theta tendency from longwave radiation
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_swrad1d !! theta tendency from shortwave radiation
+    ! optional column arrays: explicit shape (kts:kte), passed as addresses (no descriptors)
+    real(wp), intent(in) :: nc_single_moment !! tempo_cfgs%get_nc_val(nt_c_l, nt_c_o), computed by the caller
+    ! column diagnostics, set when present and their configuration flag is on; left unchanged
+    ! when the column has no microphysics (early return)
+    real(wp), dimension(kts:kte), intent(inout), optional :: rain_med_vol_diam1d, graupel_med_vol_diam1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
+
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
+    ! xncx, xngx, xqbx: copies of nc1d, ng1d, qb1d, passed only when those are present.
+    ! ncsave: single-moment cloud number, read by callees only when nc1d (or nwfa1d) is
+    ! absent; it holds nt_c_l when nc1d is present (what callees use when it is absent).
+    ! xnwfax, xnifax: copies of nwfa1d, nifa1d for aerosol_check_and_update. The routine vector
+    ! check routines take presence flags and always-present arrays (xncx, xngx, xqbx too): an
+    ! absent optional argument to a routine vector traps on the device (nvfortran).
+    logical :: has_hail !! present(ng1d) .and. present(qb1d)
+    integer :: substeps_sedi, ktop_sedi, n !! sedimentation substepping variables
+    real(wp) :: semi_sedi_factor !! semi-lagrangian sedimentation factor
+    ! receives sedimentation's surface flux for species whose precipitation is not
+    ! kept: an absent optional argument to a routine vector traps on the device (nvfortran)
+    real(wp) :: precip_discard
+    ! receive rain_fallspeed's substeps and top level where they are not used (same reason)
+    integer :: substeps_discard, ktop_discard
+  
+    
+    ! local variables
+    real(wp) :: tempc, tc0, odt
+    logical :: do_micro, supersaturated, local_first_step
+    integer :: k, nz, m
+
+    odt = 1._wp / dt
+    nz = size(qv1d)
+    has_hail = present(ng1d) .and. present(qb1d)
+
     ! after update do cloud condensation / rain evaporation --------------------------------------
     ! cloud condensation
     if (.not. tempo_cfgs%turn_off_micro_flag .and. tempo_cfgs%cloud_condensation_flag) then
@@ -952,6 +1564,94 @@ module module_mp_tempo_main
             ws_ocp(:,c), ws_lvap(:,c), ws_tcond(:,c), ws_lvt2(:,c), &
         supersaturated)
     endif 
+
+  end subroutine tempo_main_saturation_adjustment
+
+
+  subroutine tempo_main_sedimentation(c, &
+    tempo_cfgs, is_first_step, &
+    qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
+    nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
+    qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+    thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+    thten_lwrad1d, thten_swrad1d, &
+    kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
+    rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
+    max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
+    !$acc routine vector
+    !! tempo_main_column stage: sedimentation of rain, graupel, snow, ice and cloud
+    !! water (columns with has_micro only). Same arguments as tempo_main_column; the state
+    !! between stages is the column workspace (column c) and tempo_main_diags.
+    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
+    logical, intent(in) :: has_micro !! whether the column did microphysics (no early return)
+
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    integer, intent(in) :: kts, kte, ii, jj
+    real(wp), intent(in) :: dt
+    logical, intent(in), optional :: is_first_step
+    real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+    real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qv1d !! 1D water vapor mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qc1d !! 1D cloud water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qr1d !! 1D rain water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qi1d !! 1D cloud ice mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qs1d !! 1D snow mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qg1d !! 1D graupel mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: ni1d !! 1D cloud ice number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nifa1d !! 1D ice-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: qb1d !! 1D graupel volume mixing ratio \([m^{-3}\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: ng1d !! 1D graupel number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: dz1d !! 1D vertical grid spacing \([m]\)
+    integer, intent(in), optional :: land1d !! grid-point land type
+
+    ! additional optional arrays
+    real(wp), dimension(kts:kte), intent(inout), optional :: qcfrac1d !! cloud fraction
+    real(wp), dimension(kts:kte), intent(inout), optional :: qifrac1d !! cloud ice fraction
+    real(wp), dimension(kts:kte), intent(in), optional :: qc_bl1d !! cloud water mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcfrac_bl1d !! cloud fraction from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_bl1d !! potential temperature tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qvten_bl1d !! water vapor mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcten_bl1d !! cloud water mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qiten_bl1d !! cloud ice mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_lwrad1d !! theta tendency from longwave radiation
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_swrad1d !! theta tendency from shortwave radiation
+    ! optional column arrays: explicit shape (kts:kte), passed as addresses (no descriptors)
+    real(wp), intent(in) :: nc_single_moment !! tempo_cfgs%get_nc_val(nt_c_l, nt_c_o), computed by the caller
+    ! column diagnostics, set when present and their configuration flag is on; left unchanged
+    ! when the column has no microphysics (early return)
+    real(wp), dimension(kts:kte), intent(inout), optional :: rain_med_vol_diam1d, graupel_med_vol_diam1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
+
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
+    ! xncx, xngx, xqbx: copies of nc1d, ng1d, qb1d, passed only when those are present.
+    ! ncsave: single-moment cloud number, read by callees only when nc1d (or nwfa1d) is
+    ! absent; it holds nt_c_l when nc1d is present (what callees use when it is absent).
+    ! xnwfax, xnifax: copies of nwfa1d, nifa1d for aerosol_check_and_update. The routine vector
+    ! check routines take presence flags and always-present arrays (xncx, xngx, xqbx too): an
+    ! absent optional argument to a routine vector traps on the device (nvfortran).
+    logical :: has_hail !! present(ng1d) .and. present(qb1d)
+    integer :: substeps_sedi, ktop_sedi, n !! sedimentation substepping variables
+    real(wp) :: semi_sedi_factor !! semi-lagrangian sedimentation factor
+    ! receives sedimentation's surface flux for species whose precipitation is not
+    ! kept: an absent optional argument to a routine vector traps on the device (nvfortran)
+    real(wp) :: precip_discard
+    ! receive rain_fallspeed's substeps and top level where they are not used (same reason)
+    integer :: substeps_discard, ktop_discard
+  
+    
+    ! local variables
+    real(wp) :: tempc, tc0, odt
+    logical :: do_micro, supersaturated, local_first_step
+    integer :: k, nz, m
+
+    odt = 1._wp / dt
+    nz = size(qv1d)
+    has_hail = present(ng1d) .and. present(qb1d)
 
     ! sedimentation ------------------------------------------------------------------------------
     precip_discard = 0._wp
@@ -1133,6 +1833,93 @@ module module_mp_tempo_main
 
     ! after sedimentation freeze all cloud water below hgfrz temperature
     ! and melt all cloud ice above freezing
+  end subroutine tempo_main_sedimentation
+
+  subroutine tempo_main_finalize(c, &
+    tempo_cfgs, is_first_step, &
+    qv1d, qc1d, qi1d, qr1d, qs1d, qg1d, qb1d, ni1d, nr1d, nc1d, ng1d, &
+    nwfa1d, nifa1d, t1d, p1d, w1d, dz1d, land1d, &
+    qcfrac1d, qifrac1d, qc_bl1d, qcfrac_bl1d, &
+    thten_bl1d, qvten_bl1d, qcten_bl1d, qiten_bl1d, &
+    thten_lwrad1d, thten_swrad1d, &
+    kts, kte, dt, ii, jj, tempo_main_diags, nc_single_moment, &
+    rain_med_vol_diam1d, graupel_med_vol_diam1d, refl10cm1d, re_cloud1d, re_ice1d, re_snow1d, &
+    max_hail_diameter1d, cloud_number_mixing_ratio1d, has_micro)
+    !$acc routine vector
+    !! tempo_main_column's last stage: freeze/melt, final update and checks, diagnostics
+    !! (columns with has_micro only). Same arguments as tempo_main_column; the state between
+    !! stages is the column workspace (column c) and tempo_main_diags.
+    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
+    logical, intent(in) :: has_micro !! whether the column did microphysics (no early return)
+
+    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
+    integer, intent(in) :: kts, kte, ii, jj
+    real(wp), intent(in) :: dt
+    logical, intent(in), optional :: is_first_step
+    real(wp), dimension(kts:kte), intent(inout) :: t1d !! 1D temperature \([K]\)
+    real(wp), dimension(kts:kte), intent(in) :: p1d !! 1D pressure \([Pa]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qv1d !! 1D water vapor mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qc1d !! 1D cloud water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qr1d !! 1D rain water mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qi1d !! 1D cloud ice mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qs1d !! 1D snow mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: qg1d !! 1D graupel mass mixing ratio \([kg\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: ni1d !! 1D cloud ice number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout) :: nr1d !! 1D rain water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nc1d !! 1D cloud water number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nwfa1d !! 1D water-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: nifa1d !! 1D ice-friendly aerosol number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: qb1d !! 1D graupel volume mixing ratio \([m^{-3}\; kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(inout), optional :: ng1d !! 1D graupel number mixing ratio \([kg^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: w1d !! 1D vertical velocity \(m\; s^{-1}]\)
+    real(wp), dimension(kts:kte), intent(in) :: dz1d !! 1D vertical grid spacing \([m]\)
+    integer, intent(in), optional :: land1d !! grid-point land type
+
+    ! additional optional arrays
+    real(wp), dimension(kts:kte), intent(inout), optional :: qcfrac1d !! cloud fraction
+    real(wp), dimension(kts:kte), intent(inout), optional :: qifrac1d !! cloud ice fraction
+    real(wp), dimension(kts:kte), intent(in), optional :: qc_bl1d !! cloud water mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcfrac_bl1d !! cloud fraction from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_bl1d !! potential temperature tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qvten_bl1d !! water vapor mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qcten_bl1d !! cloud water mixing ratio tendency from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: qiten_bl1d !! cloud ice mixing ratio from boundary layer scheme
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_lwrad1d !! theta tendency from longwave radiation
+    real(wp), dimension(kts:kte), intent(in), optional :: thten_swrad1d !! theta tendency from shortwave radiation
+    ! optional column arrays: explicit shape (kts:kte), passed as addresses (no descriptors)
+    real(wp), intent(in) :: nc_single_moment !! tempo_cfgs%get_nc_val(nt_c_l, nt_c_o), computed by the caller
+    ! column diagnostics, set when present and their configuration flag is on; left unchanged
+    ! when the column has no microphysics (early return)
+    real(wp), dimension(kts:kte), intent(inout), optional :: rain_med_vol_diam1d, graupel_med_vol_diam1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: refl10cm1d, re_cloud1d, re_ice1d, re_snow1d
+    real(wp), dimension(kts:kte), intent(inout), optional :: max_hail_diameter1d, cloud_number_mixing_ratio1d
+
+    integer, intent(in) :: c !! workspace column (module_mp_tempo_workspace)
+    ! xncx, xngx, xqbx: copies of nc1d, ng1d, qb1d, passed only when those are present.
+    ! ncsave: single-moment cloud number, read by callees only when nc1d (or nwfa1d) is
+    ! absent; it holds nt_c_l when nc1d is present (what callees use when it is absent).
+    ! xnwfax, xnifax: copies of nwfa1d, nifa1d for aerosol_check_and_update. The routine vector
+    ! check routines take presence flags and always-present arrays (xncx, xngx, xqbx too): an
+    ! absent optional argument to a routine vector traps on the device (nvfortran).
+    logical :: has_hail !! present(ng1d) .and. present(qb1d)
+    integer :: substeps_sedi, ktop_sedi, n !! sedimentation substepping variables
+    real(wp) :: semi_sedi_factor !! semi-lagrangian sedimentation factor
+    ! receives sedimentation's surface flux for species whose precipitation is not
+    ! kept: an absent optional argument to a routine vector traps on the device (nvfortran)
+    real(wp) :: precip_discard
+    ! receive rain_fallspeed's substeps and top level where they are not used (same reason)
+    integer :: substeps_discard, ktop_discard
+  
+    
+    ! local variables
+    real(wp) :: tempc, tc0, odt
+    logical :: do_micro, supersaturated, local_first_step
+    integer :: k, nz, m
+
+    odt = 1._wp / dt
+    nz = size(qv1d)
+    has_hail = present(ng1d) .and. present(qb1d)
+
     if (.not. tempo_cfgs%turn_off_micro_flag) then
       if (present(nc1d)) ws_xncx(:,c) = nc1d
       call freeze_cloud_melt_ice(nz, temp=ws_temp(:,c), rho=ws_rho(:,c), ocp=ws_ocp(:,c), lvap=ws_lvap(:,c), &
@@ -1287,7 +2074,8 @@ module module_mp_tempo_main
           ws_l_qs(:,c), ws_rs(:,c), &
         re_cloud1d, re_ice1d, re_snow1d)
     endif
-  end subroutine tempo_main_column
+  end subroutine tempo_main_finalize
+
 
 
   subroutine aerosol_check_and_update(nz, rho, has_nwfa1d, nwfa1d, has_nifa1d, nifa1d, &
