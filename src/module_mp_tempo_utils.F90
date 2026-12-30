@@ -160,6 +160,8 @@ module module_mp_tempo_utils
     ! smof = (1+(bv_s+1)/2)th moment
     ! smog = (bm_s+bv_s+2)th moment
     ! somz = (bm**2)th moment for reflectivity
+    ! smob, smo2 and smoc are always computed; each optional moment only when present
+    ! (callers ask for 2 to 9 of them, and each costs two powers)
     use module_mp_tempo_params, only : bm_s, sa, sb, &
       oams, cse, csg, lam0, lam1, kap0, kap1, mu_s
     
@@ -202,84 +204,96 @@ module module_mp_tempo_utils
     smoc = a_ * smo2_**b_
 
     ! 0th moment. Represents snow number concentration.
-    loga_ = sa(1) + sa(2)*tc + sa(5)*tc*tc + sa(9)*tc*tc*tc
-    a_ = 10.0**loga_
-    b_ = sb(1) + sb(2)*tc + sb(5)*tc*tc + sb(9)*tc*tc*tc
-    if (present(smo0)) smo0 = a_ * smo2_**b_
+    if (present(smo0)) then
+      loga_ = sa(1) + sa(2)*tc + sa(5)*tc*tc + sa(9)*tc*tc*tc
+      a_ = 10.0**loga_
+      b_ = sb(1) + sb(2)*tc + sb(5)*tc*tc + sb(9)*tc*tc*tc
+      smo0 = a_ * smo2_**b_
+    endif
 
     ! 1st moment. Useful for depositional growth and melting.
-    loga_ = sa(1) + sa(2)*tc + sa(3) &
-      + sa(4)*tc + sa(5)*tc*tc &
-      + sa(6) + sa(7)*tc*tc &
-      + sa(8)*tc + sa(9)*tc*tc*tc &
-      + sa(10)
-    a_ = 10.0**loga_
-    b_ = sb(1)+ sb(2)*tc + sb(3) + sb(4)*tc &
-      + sb(5)*tc*tc + sb(6) &
-      + sb(7)*tc*tc + sb(8)*tc &
-      + sb(9)*tc*tc*tc + sb(10)
-    if (present(smo1)) smo1 = a_ * smo2_**b_
+    if (present(smo1)) then
+      loga_ = sa(1) + sa(2)*tc + sa(3) &
+        + sa(4)*tc + sa(5)*tc*tc &
+        + sa(6) + sa(7)*tc*tc &
+        + sa(8)*tc + sa(9)*tc*tc*tc &
+        + sa(10)
+      a_ = 10.0**loga_
+      b_ = sb(1)+ sb(2)*tc + sb(3) + sb(4)*tc &
+        + sb(5)*tc*tc + sb(6) &
+        + sb(7)*tc*tc + sb(8)*tc &
+        + sb(9)*tc*tc*tc + sb(10)
+      smo1 = a_ * smo2_**b_
+    endif
 
     ! snow number concentration (explicit integral, not smo0)
-    m0 = smob/smoc
-    mrat = smob*m0*m0*m0
-    slam1 = m0 * lam0
-    slam2 = m0 * lam1
     if (present(ns)) then
+      m0 = smob/smoc
+      mrat = smob*m0*m0*m0
+      slam1 = m0 * lam0
+      slam2 = m0 * lam1
       ns = mrat*kap0/slam1 + mrat*kap1*m0**mu_s*csg(15)/slam2**cse(15)
-    endif 
+    endif
 
     ! bv_s+2 (th) moment. Useful for riming.
-    loga_ = sa(1) + sa(2)*tc + sa(3)*cse(13) &
-      + sa(4)*tc*cse(13) + sa(5)*tc*tc &
-      + sa(6)*cse(13)*cse(13) + sa(7)*tc*tc*cse(13) &
-      + sa(8)*tc*cse(13)*cse(13) + sa(9)*tc*tc*tc &
-      + sa(10)*cse(13)*cse(13)*cse(13)
-    a_ = 10.0**loga_
-    b_ = sb(1)+ sb(2)*tc + sb(3)*cse(13) + sb(4)*tc*cse(13) &
-      + sb(5)*tc*tc + sb(6)*cse(13)*cse(13) &
-      + sb(7)*tc*tc*cse(13) + sb(8)*tc*cse(13)*cse(13) &
-      + sb(9)*tc*tc*tc + sb(10)*cse(13)*cse(13)*cse(13)
-    if (present(smoe)) smoe = a_ * smo2_**b_
+    if (present(smoe)) then
+      loga_ = sa(1) + sa(2)*tc + sa(3)*cse(13) &
+        + sa(4)*tc*cse(13) + sa(5)*tc*tc &
+        + sa(6)*cse(13)*cse(13) + sa(7)*tc*tc*cse(13) &
+        + sa(8)*tc*cse(13)*cse(13) + sa(9)*tc*tc*tc &
+        + sa(10)*cse(13)*cse(13)*cse(13)
+      a_ = 10.0**loga_
+      b_ = sb(1)+ sb(2)*tc + sb(3)*cse(13) + sb(4)*tc*cse(13) &
+        + sb(5)*tc*tc + sb(6)*cse(13)*cse(13) &
+        + sb(7)*tc*tc*cse(13) + sb(8)*tc*cse(13)*cse(13) &
+        + sb(9)*tc*tc*tc + sb(10)*cse(13)*cse(13)*cse(13)
+      smoe = a_ * smo2_**b_
+    endif
 
     ! 1+(bv_s+1)/2 (th) moment.  Useful for depositional growth.
-    loga_ = sa(1) + sa(2)*tc + sa(3)*cse(16) &
-      + sa(4)*tc*cse(16) + sa(5)*tc*tc &
-      + sa(6)*cse(16)*cse(16) + sa(7)*tc*tc*cse(16) &
-      + sa(8)*tc*cse(16)*cse(16) + sa(9)*tc*tc*tc &
-      + sa(10)*cse(16)*cse(16)*cse(16)
-    a_ = 10.0**loga_
-    b_ = sb(1)+ sb(2)*tc + sb(3)*cse(16) + sb(4)*tc*cse(16) &
-      + sb(5)*tc*tc + sb(6)*cse(16)*cse(16) &
-      + sb(7)*tc*tc*cse(16) + sb(8)*tc*cse(16)*cse(16) &
-      + sb(9)*tc*tc*tc + sb(10)*cse(16)*cse(16)*cse(16)
-    if (present(smof)) smof = a_ * smo2_**b_
+    if (present(smof)) then
+      loga_ = sa(1) + sa(2)*tc + sa(3)*cse(16) &
+        + sa(4)*tc*cse(16) + sa(5)*tc*tc &
+        + sa(6)*cse(16)*cse(16) + sa(7)*tc*tc*cse(16) &
+        + sa(8)*tc*cse(16)*cse(16) + sa(9)*tc*tc*tc &
+        + sa(10)*cse(16)*cse(16)*cse(16)
+      a_ = 10.0**loga_
+      b_ = sb(1)+ sb(2)*tc + sb(3)*cse(16) + sb(4)*tc*cse(16) &
+        + sb(5)*tc*tc + sb(6)*cse(16)*cse(16) &
+        + sb(7)*tc*tc*cse(16) + sb(8)*tc*cse(16)*cse(16) &
+        + sb(9)*tc*tc*tc + sb(10)*cse(16)*cse(16)*cse(16)
+      smof = a_ * smo2_**b_
+    endif
 
     ! bm_s + bv_s+2 (th) moment.  Useful for riming into graupel.
-    loga_ = sa(1) + sa(2)*tc + sa(3)*cse(17) &
-        + sa(4)*tc*cse(17) + sa(5)*tc*tc &
-        + sa(6)*cse(17)*cse(17) + sa(7)*tc*tc*cse(17) &
-        + sa(8)*tc*cse(17)*cse(17) + sa(9)*tc*tc*tc &
-        + sa(10)*cse(17)*cse(17)*cse(17)
-    a_ = 10.0**loga_
-    b_ = sb(1)+ sb(2)*tc + sb(3)*cse(17) + sb(4)*tc*cse(17) &
-        + sb(5)*tc*tc + sb(6)*cse(17)*cse(17) &
-        + sb(7)*tc*tc*cse(17) + sb(8)*tc*cse(17)*cse(17) &
-        + sb(9)*tc*tc*tc + sb(10)*cse(17)*cse(17)*cse(17)
-    if (present(smog)) smog = a_ * smo2_**b_
+    if (present(smog)) then
+      loga_ = sa(1) + sa(2)*tc + sa(3)*cse(17) &
+          + sa(4)*tc*cse(17) + sa(5)*tc*tc &
+          + sa(6)*cse(17)*cse(17) + sa(7)*tc*tc*cse(17) &
+          + sa(8)*tc*cse(17)*cse(17) + sa(9)*tc*tc*tc &
+          + sa(10)*cse(17)*cse(17)*cse(17)
+      a_ = 10.0**loga_
+      b_ = sb(1)+ sb(2)*tc + sb(3)*cse(17) + sb(4)*tc*cse(17) &
+          + sb(5)*tc*tc + sb(6)*cse(17)*cse(17) &
+          + sb(7)*tc*tc*cse(17) + sb(8)*tc*cse(17)*cse(17) &
+          + sb(9)*tc*tc*tc + sb(10)*cse(17)*cse(17)*cse(17)
+      smog = a_ * smo2_**b_
+    endif
 
     !..Calculate bm_s*2 (th) moment.  Useful for reflectivity.
-    loga_ = sa(1) + sa(2)*tc + sa(3)*cse(3) &
-      + sa(4)*tc*cse(3) + sa(5)*tc*tc &
-      + sa(6)*cse(3)*cse(3) + sa(7)*tc*tc*cse(3) &
-      + sa(8)*tc*cse(3)*cse(3) + sa(9)*tc*tc*tc &
-      + sa(10)*cse(3)*cse(3)*cse(3)
-    a_ = 10.0**loga_
-    b_ = sb(1)+ sb(2)*tc + sb(3)*cse(3) + sb(4)*tc*cse(3) &
-      + sb(5)*tc*tc + sb(6)*cse(3)*cse(3) &
-      + sb(7)*tc*tc*cse(3) + sb(8)*tc*cse(3)*cse(3) &
-      + sb(9)*tc*tc*tc + sb(10)*cse(3)*cse(3)*cse(3)
-    if (present(smoz)) smoz = a_ * smo2**b_
+    if (present(smoz)) then
+      loga_ = sa(1) + sa(2)*tc + sa(3)*cse(3) &
+        + sa(4)*tc*cse(3) + sa(5)*tc*tc &
+        + sa(6)*cse(3)*cse(3) + sa(7)*tc*tc*cse(3) &
+        + sa(8)*tc*cse(3)*cse(3) + sa(9)*tc*tc*tc &
+        + sa(10)*cse(3)*cse(3)*cse(3)
+      a_ = 10.0**loga_
+      b_ = sb(1)+ sb(2)*tc + sb(3)*cse(3) + sb(4)*tc*cse(3) &
+        + sb(5)*tc*tc + sb(6)*cse(3)*cse(3) &
+        + sb(7)*tc*tc*cse(3) + sb(8)*tc*cse(3)*cse(3) &
+        + sb(9)*tc*tc*tc + sb(10)*cse(3)*cse(3)*cse(3)
+      smoz = a_ * smo2**b_
+    endif
 
   end subroutine snow_moments
 

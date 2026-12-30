@@ -3,16 +3,19 @@ module module_mp_tempo_driver
   !! also allocates and fills diagnostic arrays
   use module_mp_tempo_cfgs, only : ty_tempo_cfgs, ty_tempo_table_cfgs
   use module_mp_tempo_params, only : wp, sp, dp, nt_c_l, nt_c_o
-  use module_mp_tempo_main, only : tempo_main_host, tempo_main_setup, tempo_main_rain_processes, &
+  use module_mp_tempo_main, only : tempo_main_host, tempo_main_setup, tempo_main_snow_moments, &
+    tempo_main_rain_processes, &
     tempo_main_ice_processes, tempo_main_riming_melting, tempo_main_apply_tendencies, &
     tempo_main_saturation_adjustment, tempo_main_sedimentation_rain, &
     tempo_main_sedimentation_graupel, tempo_main_sedimentation_snow_ice_cloud, tempo_main_finalize, &
     ty_tempo_column_diags, n_tend
-  use module_mp_tempo_workspace, only : tempo_ws_ensure, ws_t1d, ws_p1d, ws_qv1d, ws_qc1d, &
-    ws_qr1d, ws_qi1d, ws_qs1d, ws_qg1d, ws_ni1d, ws_nr1d, ws_w1d, ws_dz1d, ws_nc1d, ws_nwfa1d, &
-    ws_nifa1d, ws_ng1d, ws_qb1d, ws_rain_med_vol_diam1d, ws_graupel_med_vol_diam1d, &
-    ws_refl10cm1d, ws_re_cloud1d, ws_re_ice1d, ws_re_snow1d, ws_max_hail_diameter1d, &
-    ws_cloud_number_mixing_ratio1d
+  use module_mp_tempo_workspace, only : tempo_ws_ensure, opt_nc, opt_nwfa, opt_nifa, opt_ng, &
+    opt_qb, opt_rain_med_vol_diam, opt_graupel_med_vol_diam, opt_refl10cm, opt_re_cloud, &
+    opt_re_ice, opt_re_snow, opt_max_hail_diameter, opt_cloud_number_mixing_ratio, opt_bl, &
+    opt_land, ws_r, iw_cloud_number_mixing_ratio1d, iw_dz1d, iw_graupel_med_vol_diam1d, &
+    iw_max_hail_diameter1d, iw_nc1d, iw_ng1d, iw_ni1d, iw_nifa1d, iw_nr1d, iw_nwfa1d, iw_p1d, &
+    iw_qb1d, iw_qc1d, iw_qg1d, iw_qi1d, iw_qr1d, iw_qs1d, iw_qv1d, iw_rain_med_vol_diam1d, &
+    iw_re_cloud1d, iw_re_ice1d, iw_re_snow1d, iw_refl10cm1d, iw_t1d, iw_w1d
   use module_mp_tempo_utils, only : compute_efrw, compute_efsw, compute_drop_evap, qi_aut_qs
   use module_mp_tempo_ml, only : ty_tempo_ml_data, nc_ml_nodes, nc_ml_input, nc_ml_output, &
     nc_ml_trans_mean, nc_ml_trans_var, nc_ml_w00, nc_ml_w01, nc_ml_b00, nc_ml_b01, save_or_read_ml_data
@@ -815,6 +818,7 @@ module module_mp_tempo_driver
     ! freed by the OpenACC runtime at every launch (~64k allocations/day per rank with
     ! NVCOMPILER_ACC_CUDA_MEMALLOCASYNC=1, perf39)
     logical :: aero, hail, do_cnmr, do_rmvd, do_gmvd, do_re, do_refl, do_hail
+    integer :: opt
     logical :: do_rec, do_rei, do_res
     integer :: i, j, k
     logical :: emit, save_sub
@@ -823,6 +827,19 @@ module module_mp_tempo_driver
 
     aero = present(nc)
     hail = present(ng)
+    ! the stages' optional column arrays: aerosol-aware (nc, nwfa, nifa), hail-aware
+    ! (ng, qb) and the diagnostics, which the device path always fills
+    opt = 0
+    if (aero) opt = ibset(ibset(ibset(opt, opt_nc), opt_nwfa), opt_nifa)
+    if (hail) opt = ibset(ibset(opt, opt_ng), opt_qb)
+    opt = ibset(opt, opt_rain_med_vol_diam)
+    opt = ibset(opt, opt_graupel_med_vol_diam)
+    opt = ibset(opt, opt_refl10cm)
+    opt = ibset(opt, opt_re_cloud)
+    opt = ibset(opt, opt_re_ice)
+    opt = ibset(opt, opt_re_snow)
+    opt = ibset(opt, opt_max_hail_diameter)
+    opt = ibset(opt, opt_cloud_number_mixing_ratio)
     ! the same conditions as the host loop (tempo_diags arrays are allocated iff their flag is on)
     do_cnmr = present(cloud_number_mixing_ratio) .and. tempo_cfgs%cloud_number_mixing_ratio_flag
     do_rmvd = present(rain_med_vol_diam) .and. tempo_cfgs%rain_med_vol_diam_flag
@@ -889,40 +906,40 @@ module module_mp_tempo_driver
         !$acc loop vector private(nwfa_k)
         do k = kts, kte
           if (use_temperature) then
-            ws_t1d(k, c) = t(i,k,j)
+            ws_r(k, iw_t1d, c) = t(i,k,j)
           else
-            ws_t1d(k, c) = th(i,k,j) * pii(i,k,j)
+            ws_r(k, iw_t1d, c) = th(i,k,j) * pii(i,k,j)
           endif
-          ws_p1d(k, c) = p(i,k,j)
-          ws_w1d(k, c) = w(i,k,j)
-          ws_dz1d(k, c) = dz(i,k,j)
-          ws_qv1d(k, c) = qv(i,k,j)
-          ws_qc1d(k, c) = qc(i,k,j)
-          ws_qi1d(k, c) = qi(i,k,j)
-          ws_qr1d(k, c) = qr(i,k,j)
-          ws_qs1d(k, c) = qs(i,k,j)
-          ws_qg1d(k, c) = qg(i,k,j)
-          ws_ni1d(k, c) = ni(i,k,j)
-          ws_nr1d(k, c) = nr(i,k,j)
+          ws_r(k, iw_p1d, c) = p(i,k,j)
+          ws_r(k, iw_w1d, c) = w(i,k,j)
+          ws_r(k, iw_dz1d, c) = dz(i,k,j)
+          ws_r(k, iw_qv1d, c) = qv(i,k,j)
+          ws_r(k, iw_qc1d, c) = qc(i,k,j)
+          ws_r(k, iw_qi1d, c) = qi(i,k,j)
+          ws_r(k, iw_qr1d, c) = qr(i,k,j)
+          ws_r(k, iw_qs1d, c) = qs(i,k,j)
+          ws_r(k, iw_qg1d, c) = qg(i,k,j)
+          ws_r(k, iw_ni1d, c) = ni(i,k,j)
+          ws_r(k, iw_nr1d, c) = nr(i,k,j)
           if (aero) then
             nwfa_k = nwfa(i,k,j)
             if (emit .and. k == kts) nwfa_k = nwfa_k + nwfa2d(i,j) * dt
-            ws_nwfa1d(k, c) = nwfa_k
-            ws_nifa1d(k, c) = nifa(i,k,j)
-            ws_nc1d(k, c) = nc(i,k,j)
+            ws_r(k, iw_nwfa1d, c) = nwfa_k
+            ws_r(k, iw_nifa1d, c) = nifa(i,k,j)
+            ws_r(k, iw_nc1d, c) = nc(i,k,j)
           endif
           if (hail) then
-            ws_ng1d(k, c) = ng(i,k,j)
-            ws_qb1d(k, c) = qb(i,k,j)
+            ws_r(k, iw_ng1d, c) = ng(i,k,j)
+            ws_r(k, iw_qb1d, c) = qb(i,k,j)
           endif
-          ws_rain_med_vol_diam1d(k, c) = 0._wp
-          ws_graupel_med_vol_diam1d(k, c) = 0._wp
-          ws_refl10cm1d(k, c) = -35._wp
-          ws_re_cloud1d(k, c) = 0._wp
-          ws_re_ice1d(k, c) = 0._wp
-          ws_re_snow1d(k, c) = 0._wp
-          ws_max_hail_diameter1d(k, c) = 0._wp
-          ws_cloud_number_mixing_ratio1d(k, c) = 0._wp
+          ws_r(k, iw_rain_med_vol_diam1d, c) = 0._wp
+          ws_r(k, iw_graupel_med_vol_diam1d, c) = 0._wp
+          ws_r(k, iw_refl10cm1d, c) = -35._wp
+          ws_r(k, iw_re_cloud1d, c) = 0._wp
+          ws_r(k, iw_re_ice1d, c) = 0._wp
+          ws_r(k, iw_re_snow1d, c) = 0._wp
+          ws_r(k, iw_max_hail_diameter1d, c) = 0._wp
+          ws_r(k, iw_cloud_number_mixing_ratio1d, c) = 0._wp
         enddo
       enddo
     enddo
@@ -938,22 +955,22 @@ module module_mp_tempo_driver
             !$acc loop vector private(th_k, nwfa_k)
             do k = kts, kte
               if (.not. use_temperature) then
-                th_k = ws_t1d(k, c) / pii(i,k,j)
-                ws_t1d(k, c) = th_k * pii(i,k,j)
+                th_k = ws_r(k, iw_t1d, c) / pii(i,k,j)
+                ws_r(k, iw_t1d, c) = th_k * pii(i,k,j)
               endif
               if (emit) then
                 nwfa_k = nwfa(i,k,j)
                 if (k == kts) nwfa_k = nwfa_k + nwfa2d(i,j) * dt
-                ws_nwfa1d(k, c) = nwfa_k
+                ws_r(k, iw_nwfa1d, c) = nwfa_k
               endif
-              ws_rain_med_vol_diam1d(k, c) = 0._wp
-              ws_graupel_med_vol_diam1d(k, c) = 0._wp
-              ws_refl10cm1d(k, c) = -35._wp
-              ws_re_cloud1d(k, c) = 0._wp
-              ws_re_ice1d(k, c) = 0._wp
-              ws_re_snow1d(k, c) = 0._wp
-              ws_max_hail_diameter1d(k, c) = 0._wp
-              ws_cloud_number_mixing_ratio1d(k, c) = 0._wp
+              ws_r(k, iw_rain_med_vol_diam1d, c) = 0._wp
+              ws_r(k, iw_graupel_med_vol_diam1d, c) = 0._wp
+              ws_r(k, iw_refl10cm1d, c) = -35._wp
+              ws_r(k, iw_re_cloud1d, c) = 0._wp
+              ws_r(k, iw_re_ice1d, c) = 0._wp
+              ws_r(k, iw_re_snow1d, c) = 0._wp
+              ws_r(k, iw_max_hail_diameter1d, c) = 0._wp
+              ws_r(k, iw_cloud_number_mixing_ratio1d, c) = 0._wp
             enddo
           enddo
         enddo
@@ -963,18 +980,18 @@ module module_mp_tempo_driver
       do j = jts, jte
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
-          if (aero .and. hail) then
-            call tempo_column_aero_hail_setup(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-              nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-          elseif (aero) then
-            call tempo_column_aero_setup(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-              nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-          elseif (hail) then
-            call tempo_column_hail_setup(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-              nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-          else
-            call tempo_column_plain_setup(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-              nc_single_moment, ws_cdiags(c), ws_has_micro(c))
+          call tempo_main_setup(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+            ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
+        enddo
+      enddo
+
+      !$acc parallel loop gang collapse(2) vector_length(32) default(present) private(c)
+      do j = jts, jte
+        do i = its, ite
+          c = (j - jts)*nci + (i - its) + 1
+          if (ws_has_micro(c)) then
+            call tempo_main_snow_moments(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -984,19 +1001,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_rain_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_rain_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_rain_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_rain_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_rain_processes(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -1006,19 +1012,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_ice_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_ice_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_ice_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_ice_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_ice_processes(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -1028,19 +1023,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_riming_melting(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_riming_melting(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_riming_melting(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_riming_melting(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_riming_melting(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -1050,19 +1034,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_apply_tendencies(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_apply_tendencies(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_apply_tendencies(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_apply_tendencies(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_apply_tendencies(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -1072,19 +1045,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_saturation_adjustment(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_saturation_adjustment(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_saturation_adjustment(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_saturation_adjustment(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_saturation_adjustment(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -1094,19 +1056,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_sedimentation_rain(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_sedimentation_rain(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_sedimentation_rain(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_sedimentation_rain(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_sedimentation_rain(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -1116,19 +1067,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_sedimentation_graupel(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_sedimentation_graupel(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_sedimentation_graupel(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_sedimentation_graupel(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_sedimentation_graupel(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -1138,19 +1078,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_sedimentation_snow_ice_cloud(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_sedimentation_snow_ice_cloud(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_sedimentation_snow_ice_cloud(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_sedimentation_snow_ice_cloud(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_sedimentation_snow_ice_cloud(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
         enddo
       enddo
@@ -1160,19 +1089,8 @@ module module_mp_tempo_driver
         do i = its, ite
           c = (j - jts)*nci + (i - its) + 1
           if (ws_has_micro(c)) then
-            if (aero .and. hail) then
-              call tempo_column_aero_hail_finalize(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (aero) then
-              call tempo_column_aero_finalize(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            elseif (hail) then
-              call tempo_column_hail_finalize(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            else
-              call tempo_column_plain_finalize(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-                nc_single_moment, ws_cdiags(c), ws_has_micro(c))
-            endif
+            call tempo_main_finalize(c, tempo_cfgs, is_first_step, kts, kte, dt, i, j, &
+              ws_cdiags(c), nc_single_moment, opt, 0, ws_has_micro(c))
           endif
           if (save_sub) then
             rain_precip_sub(i,j,n) = ws_cdiags(c)%rain_precip
@@ -1197,42 +1115,42 @@ module module_mp_tempo_driver
         frozen_fraction(i,j) = ws_cdiags(c)%frozen_fraction
         frz_rain_precip(i,j) = ws_cdiags(c)%frz_rain_precip
         if (do_hail) then
-          max_hail_diameter_sfc(i,j) = ws_max_hail_diameter1d(kts, c)
-          max_hail_diameter_column(i,j) = maxval(ws_max_hail_diameter1d(:,c))
+          max_hail_diameter_sfc(i,j) = ws_r(kts, iw_max_hail_diameter1d, c)
+          max_hail_diameter_column(i,j) = maxval(ws_r(:, iw_max_hail_diameter1d, c))
         endif
 
         ! 3d diagnostics and return variables to model
         !$acc loop vector
         do k = kts, kte
-          if (do_cnmr) cloud_number_mixing_ratio(i,k,j) = ws_cloud_number_mixing_ratio1d(k, c)
-          if (do_rmvd) rain_med_vol_diam(i,k,j) = ws_rain_med_vol_diam1d(k, c)
-          if (do_gmvd) graupel_med_vol_diam(i,k,j) = ws_graupel_med_vol_diam1d(k, c)
-          if (do_rec) re_cloud(i,k,j) = ws_re_cloud1d(k, c)
-          if (do_rei) re_ice(i,k,j) = ws_re_ice1d(k, c)
-          if (do_res) re_snow(i,k,j) = ws_re_snow1d(k, c)
-          if (do_refl) refl10cm(i,k,j) = ws_refl10cm1d(k, c)
+          if (do_cnmr) cloud_number_mixing_ratio(i,k,j) = ws_r(k, iw_cloud_number_mixing_ratio1d, c)
+          if (do_rmvd) rain_med_vol_diam(i,k,j) = ws_r(k, iw_rain_med_vol_diam1d, c)
+          if (do_gmvd) graupel_med_vol_diam(i,k,j) = ws_r(k, iw_graupel_med_vol_diam1d, c)
+          if (do_rec) re_cloud(i,k,j) = ws_r(k, iw_re_cloud1d, c)
+          if (do_rei) re_ice(i,k,j) = ws_r(k, iw_re_ice1d, c)
+          if (do_res) re_snow(i,k,j) = ws_r(k, iw_re_snow1d, c)
+          if (do_refl) refl10cm(i,k,j) = ws_r(k, iw_refl10cm1d, c)
           if (aero) then
-            nc(i,k,j) = ws_nc1d(k, c)
-            nwfa(i,k,j) = ws_nwfa1d(k, c)
-            nifa(i,k,j) = ws_nifa1d(k, c)
+            nc(i,k,j) = ws_r(k, iw_nc1d, c)
+            nwfa(i,k,j) = ws_r(k, iw_nwfa1d, c)
+            nifa(i,k,j) = ws_r(k, iw_nifa1d, c)
           endif
           if (hail) then
-            ng(i,k,j) = ws_ng1d(k, c)
-            qb(i,k,j) = ws_qb1d(k, c)
+            ng(i,k,j) = ws_r(k, iw_ng1d, c)
+            qb(i,k,j) = ws_r(k, iw_qb1d, c)
           endif
-          qv(i,k,j) = ws_qv1d(k, c)
-          qc(i,k,j) = ws_qc1d(k, c)
-          qi(i,k,j) = ws_qi1d(k, c)
-          qr(i,k,j) = ws_qr1d(k, c)
-          qs(i,k,j) = ws_qs1d(k, c)
-          qg(i,k,j) = ws_qg1d(k, c)
-          ni(i,k,j) = ws_ni1d(k, c)
-          nr(i,k,j) = ws_nr1d(k, c)
+          qv(i,k,j) = ws_r(k, iw_qv1d, c)
+          qc(i,k,j) = ws_r(k, iw_qc1d, c)
+          qi(i,k,j) = ws_r(k, iw_qi1d, c)
+          qr(i,k,j) = ws_r(k, iw_qr1d, c)
+          qs(i,k,j) = ws_r(k, iw_qs1d, c)
+          qg(i,k,j) = ws_r(k, iw_qg1d, c)
+          ni(i,k,j) = ws_r(k, iw_ni1d, c)
+          nr(i,k,j) = ws_r(k, iw_nr1d, c)
           ! tempo main returns temperature (t1d), so convert to theta if needed
           if (use_temperature) then
-            t(i,k,j) = ws_t1d(k, c)
+            t(i,k,j) = ws_r(k, iw_t1d, c)
           else
-            th(i,k,j) = ws_t1d(k, c) / pii(i,k,j)
+            th(i,k,j) = ws_r(k, iw_t1d, c) / pii(i,k,j)
           endif
         enddo
       enddo
@@ -1269,1156 +1187,6 @@ module module_mp_tempo_driver
     endif
     allocate(ws_cdiags(ncol), ws_has_micro(ncol))
   end subroutine tempo_cdiags_ensure
-
-  subroutine tempo_column_aero_hail_setup(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_setup for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
-    logical, intent(out) :: w_has_micro
-
-    call tempo_main_setup(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_setup
-
-  subroutine tempo_column_aero_setup(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_setup for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
-    logical, intent(out) :: w_has_micro
-
-    call tempo_main_setup(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_setup
-
-  subroutine tempo_column_hail_setup(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_setup for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
-    logical, intent(out) :: w_has_micro
-
-    call tempo_main_setup(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_setup
-
-  subroutine tempo_column_plain_setup(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_setup for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(out) :: tempo_main_diags
-    logical, intent(out) :: w_has_micro
-
-    call tempo_main_setup(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_setup
-
-  subroutine tempo_column_aero_hail_rain_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_rain_processes for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_rain_processes(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_rain_processes
-
-  subroutine tempo_column_aero_rain_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_rain_processes for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_rain_processes(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_rain_processes
-
-  subroutine tempo_column_hail_rain_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_rain_processes for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_rain_processes(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_rain_processes
-
-  subroutine tempo_column_plain_rain_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_rain_processes for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_rain_processes(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_rain_processes
-
-  subroutine tempo_column_aero_hail_ice_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_ice_processes for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_ice_processes(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_ice_processes
-
-  subroutine tempo_column_aero_ice_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_ice_processes for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_ice_processes(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_ice_processes
-
-  subroutine tempo_column_hail_ice_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_ice_processes for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_ice_processes(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_ice_processes
-
-  subroutine tempo_column_plain_ice_processes(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_ice_processes for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_ice_processes(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_ice_processes
-
-  subroutine tempo_column_aero_hail_riming_melting(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_riming_melting for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_riming_melting(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_riming_melting
-
-  subroutine tempo_column_aero_riming_melting(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_riming_melting for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_riming_melting(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_riming_melting
-
-  subroutine tempo_column_hail_riming_melting(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_riming_melting for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_riming_melting(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_riming_melting
-
-  subroutine tempo_column_plain_riming_melting(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_riming_melting for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_riming_melting(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_riming_melting
-
-  subroutine tempo_column_aero_hail_apply_tendencies(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_apply_tendencies for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_apply_tendencies(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_apply_tendencies
-
-  subroutine tempo_column_aero_apply_tendencies(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_apply_tendencies for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_apply_tendencies(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_apply_tendencies
-
-  subroutine tempo_column_hail_apply_tendencies(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_apply_tendencies for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_apply_tendencies(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_apply_tendencies
-
-  subroutine tempo_column_plain_apply_tendencies(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_apply_tendencies for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_apply_tendencies(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_apply_tendencies
-
-  subroutine tempo_column_aero_hail_saturation_adjustment(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_saturation_adjustment for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_saturation_adjustment(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_saturation_adjustment
-
-  subroutine tempo_column_aero_saturation_adjustment(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_saturation_adjustment for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_saturation_adjustment(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_saturation_adjustment
-
-  subroutine tempo_column_hail_saturation_adjustment(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_saturation_adjustment for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_saturation_adjustment(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_saturation_adjustment
-
-  subroutine tempo_column_plain_saturation_adjustment(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_saturation_adjustment for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_saturation_adjustment(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_saturation_adjustment
-
-  subroutine tempo_column_aero_hail_sedimentation_rain(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_rain for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_rain(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_sedimentation_rain
-
-  subroutine tempo_column_aero_sedimentation_rain(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_rain for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_rain(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_sedimentation_rain
-
-  subroutine tempo_column_hail_sedimentation_rain(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_rain for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_rain(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_sedimentation_rain
-
-  subroutine tempo_column_plain_sedimentation_rain(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_rain for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_rain(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_sedimentation_rain
-
-  subroutine tempo_column_aero_hail_sedimentation_graupel(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_graupel for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_graupel(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_sedimentation_graupel
-
-  subroutine tempo_column_aero_sedimentation_graupel(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_graupel for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_graupel(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_sedimentation_graupel
-
-  subroutine tempo_column_hail_sedimentation_graupel(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_graupel for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_graupel(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_sedimentation_graupel
-
-  subroutine tempo_column_plain_sedimentation_graupel(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_graupel for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_graupel(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_sedimentation_graupel
-
-  subroutine tempo_column_aero_hail_sedimentation_snow_ice_cloud(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_snow_ice_cloud for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_snow_ice_cloud(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_sedimentation_snow_ice_cloud
-
-  subroutine tempo_column_aero_sedimentation_snow_ice_cloud(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_snow_ice_cloud for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_snow_ice_cloud(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_sedimentation_snow_ice_cloud
-
-  subroutine tempo_column_hail_sedimentation_snow_ice_cloud(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_snow_ice_cloud for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_snow_ice_cloud(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_sedimentation_snow_ice_cloud
-
-  subroutine tempo_column_plain_sedimentation_snow_ice_cloud(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_sedimentation_snow_ice_cloud for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_sedimentation_snow_ice_cloud(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_sedimentation_snow_ice_cloud
-
-  subroutine tempo_column_aero_hail_finalize(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_finalize for column c of the device workspace,
-    !! optional arrays: nc, nwfa, nifa, ng and qb present. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_finalize(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      nc1d=ws_nc1d(:,c), ng1d=ws_ng1d(:,c), nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), &
-      t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, &
-      kte=kte, dt=dt, ii=i, jj=j, tempo_main_diags=tempo_main_diags, &
-      nc_single_moment=nc_single_moment, rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_hail_finalize
-
-  subroutine tempo_column_aero_finalize(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_finalize for column c of the device workspace,
-    !! optional arrays: nc, nwfa and nifa present (no hail). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_finalize(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), nc1d=ws_nc1d(:,c), &
-      nwfa1d=ws_nwfa1d(:,c), nifa1d=ws_nifa1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), &
-      w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_aero_finalize
-
-  subroutine tempo_column_hail_finalize(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_finalize for column c of the device workspace,
-    !! optional arrays: ng and qb present (no aerosols). A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_finalize(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), qb1d=ws_qb1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), &
-      ng1d=ws_ng1d(:,c), t1d=ws_t1d(:,c), p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), &
-      dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, jj=j, &
-      tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_hail_finalize
-
-  subroutine tempo_column_plain_finalize(c, i, j, kts, kte, dt, tempo_cfgs, is_first_step, &
-    nc_single_moment, tempo_main_diags, w_has_micro)
-    !$acc routine vector
-    !! tempo_run_device's call of tempo_main_finalize for column c of the device workspace,
-    !! optional arrays: none of nc, nwfa, nifa, ng, qb. A routine of its own so the kernel
-    !! passes a few scalars: the kernel frame held one argument block per call site (4) and
-    !! the sub-step loop's spills (stack 9.5 KB/thread, perf58)
-    integer, intent(in) :: c, i, j, kts, kte
-    real(wp), intent(in) :: dt, nc_single_moment
-    type(ty_tempo_cfgs), intent(in) :: tempo_cfgs
-    logical, intent(in) :: is_first_step
-    type(ty_tempo_column_diags), intent(inout) :: tempo_main_diags
-    logical, intent(in) :: w_has_micro
-
-    call tempo_main_finalize(c, &
-      tempo_cfgs=tempo_cfgs, is_first_step=is_first_step, qv1d=ws_qv1d(:,c), &
-      qc1d=ws_qc1d(:,c), qi1d=ws_qi1d(:,c), qr1d=ws_qr1d(:,c), qs1d=ws_qs1d(:,c), &
-      qg1d=ws_qg1d(:,c), ni1d=ws_ni1d(:,c), nr1d=ws_nr1d(:,c), t1d=ws_t1d(:,c), &
-      p1d=ws_p1d(:,c), w1d=ws_w1d(:,c), dz1d=ws_dz1d(:,c), kts=kts, kte=kte, dt=dt, ii=i, &
-      jj=j, tempo_main_diags=tempo_main_diags, nc_single_moment=nc_single_moment, &
-      rain_med_vol_diam1d=ws_rain_med_vol_diam1d(:,c), &
-      graupel_med_vol_diam1d=ws_graupel_med_vol_diam1d(:,c), refl10cm1d=ws_refl10cm1d(:,c), &
-      re_cloud1d=ws_re_cloud1d(:,c), re_ice1d=ws_re_ice1d(:,c), re_snow1d=ws_re_snow1d(:,c), &
-      max_hail_diameter1d=ws_max_hail_diameter1d(:,c), &
-      cloud_number_mixing_ratio1d=ws_cloud_number_mixing_ratio1d(:,c), &
-      has_micro=w_has_micro)
-  end subroutine tempo_column_plain_finalize
 #endif
 
 
